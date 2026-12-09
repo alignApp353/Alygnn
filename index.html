@@ -1652,12 +1652,10 @@ const { createClient } = supabase;
   #alygnn-app-invite .invite-secondary{background:#fff;color:#345F91;border:1px solid #C9D8E3}
   #alygnn-app-invite .invite-website{margin-top:17px;border:0;background:transparent;color:#596B7B;font-size:13px;font-weight:700;cursor:pointer;padding:9px}
   #alygnn-app-invite .invite-note{display:block;font:400 12px/1.55 'DM Sans',Arial,sans-serif;color:#667789;margin:10px 0 0}
-  #alygnn-app-invite .invite-close{position:absolute;top:10px;right:12px;width:34px;height:34px;display:grid;place-items:center;border:0;background:transparent;color:#687786;font-size:25px;cursor:pointer}
   @media(min-width:901px){#alygnn-app-invite{display:none!important}}
 </style>
 <div id="alygnn-app-invite" role="dialog" aria-modal="true" aria-labelledby="alygnn-app-invite-title" hidden>
   <div class="invite-card">
-    <button type="button" class="invite-close" aria-label="Continue on website" id="alygnn-invite-close">&times;</button>
     <div class="invite-logo">Alygnn<span>.</span></div>
     <h2 id="alygnn-app-invite-title">Continue with Alygnn</h2>
     <p>Use the Alygnn app for the best experience, or keep browsing the website.</p>
@@ -1680,7 +1678,6 @@ const { createClient } = supabase;
   store.href=ios?'https://apps.apple.com/us/search?term=Alygnn':'https://play.google.com/store/search?q=Alygnn&c=apps';
   store.textContent=ios?'Find Alygnn on the App Store':'Find Alygnn on Google Play';
   const done=()=>{modal.hidden=true;try{sessionStorage.setItem('alygnn_home_app_invite_dismissed_v1','1')}catch(_){}};
-  document.getElementById('alygnn-invite-close').addEventListener('click',done);
   document.getElementById('alygnn-invite-web').addEventListener('click',done);
   document.getElementById('alygnn-invite-return').addEventListener('click',()=>{
     // Attempt a native app URL. An iOS URL type / Android intent filter for
