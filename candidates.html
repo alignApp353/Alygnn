@@ -1004,25 +1004,24 @@ let candidatePageMessageChannel = null;
 let candidatePageNotificationPollTimer = null;
 let candidatePageNotificationRefreshBusy = false;
 
-function candidatePageEmployerCandidateName(candidateId){
-  const match = candidates.find(c => String(c.profile?.id || '') === String(candidateId || ''));
-  const profile = match?.profile || {};
-  const direct = String(profile.full_name || '').trim();
-  if(direct) return direct;
-
-  let resume = profile.resume_data;
-  if(typeof resume === 'string'){
+function applicantDisplayName(profile) {
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  const valid = value => { const name = clean(value); return name && !/^(candidate|applicant|unknown|n\/a)$/i.test(name) ? name : ''; };
+  const direct = valid(profile?.full_name);
+  if (direct) return direct;
+  let resume = profile?.resume_data;
+  if (typeof resume === 'string') {
     try { resume = JSON.parse(resume); } catch (_) { resume = {}; }
   }
-  if(!resume || typeof resume !== 'object') resume = {};
-  const personal = resume.personal && typeof resume.personal === 'object' ? resume.personal : {};
+  if (!resume || typeof resume !== 'object') return '';
+  const personal = resume.personal || {};
+  const joined = obj => [clean(obj.first_name || obj.firstName), clean(obj.last_name || obj.lastName)].filter(Boolean).join(' ');
+  return [resume.name, resume.full_name, resume.fullName, personal.name, personal.full_name, personal.fullName, joined(personal), joined(resume)].map(valid).find(Boolean) || '';
+}
 
-  return String(
-    resume.name ||
-    resume.full_name ||
-    [personal.first_name, personal.last_name].filter(Boolean).join(' ') ||
-    'Candidate'
-  ).trim();
+function candidatePageEmployerCandidateName(candidateId){
+  const match = candidates.find(c => String(c.profile?.id || '') === String(candidateId || ''));
+  return applicantDisplayName(match?.profile) || 'Candidate';
 }
 
 async function fetchCandidatePageUnreadMessages(){
@@ -1148,7 +1147,7 @@ function candidatePageNotificationApplication(n){
 
   const haystack=`${n?.title||''} ${n?.body||''}`.toLowerCase();
   const scored=candidates.map(c=>{
-    const name=String(c.profile?.full_name||'').trim().toLowerCase();
+    const name=applicantDisplayName(c.profile).toLowerCase();
     const jobTitle=String(c.job?.title||'').trim().toLowerCase();
     let score=0;
     if(name&&haystack.includes(name)) score+=60;
@@ -1207,7 +1206,7 @@ function renderCandidatePageNotifications(items){
     if(isApplicant){
       const c=candidatePageNotificationApplication(n);
       if(c?.job){
-        const name=c.profile?.full_name||'A candidate';
+        const name=applicantDisplayName(c.profile)||'A candidate';
         return `
           <a class="notif-item ${n.read_at?'':'unread'}" href="#"
              onclick="handleCandidatePageApplicantNotification(event,'${n.id}')">
@@ -1989,7 +1988,7 @@ async function loadData(){
 function orderedCandidates(list,sort){
   const copy=[...list];
   if(sort==='match')return copy.sort((a,b)=>b.match.score-a.match.score||new Date(b.appliedAt)-new Date(a.appliedAt));
-  if(sort==='name')return copy.sort((a,b)=>String(a.profile.full_name||'').localeCompare(String(b.profile.full_name||'')));
+  if(sort==='name')return copy.sort((a,b)=>applicantDisplayName(a.profile).localeCompare(applicantDisplayName(b.profile)));
   return copy.sort((a,b)=>new Date(b.appliedAt||0)-new Date(a.appliedAt||0));
 }
 
@@ -2051,7 +2050,7 @@ function renderDecisionOverview(status,query){
       const candidateMatches=people.some(c=>{
         const resumeText=candidateResumeText(c.match.resume);
         return [
-          c.profile.full_name,
+          applicantDisplayName(c.profile),
           resumeText,
           c.match.score,
           scoreBand(c.match.score)
@@ -2241,7 +2240,7 @@ function renderGroups(){
     jobCandidates=jobCandidates.filter(c=>{
       const resumeText=candidateResumeText(c.match.resume);
       return [
-        c.profile.full_name,
+        applicantDisplayName(c.profile),
         resumeText,
         c.match.score,
         scoreBand(c.match.score)
@@ -2300,10 +2299,10 @@ function renderCandidate(c,showJobContext=false){
     <article class="candidate-card ${focus?'notification-focus':''}" data-application-id="${escapeHtml(c.applicationId)}">
       <div class="candidate-main">
         <div class="candidate-top">
-          <div class="candidate-avatar">${escapeHtml(getInitials(c.profile.full_name))}</div>
+          <div class="candidate-avatar">${escapeHtml(getInitials(applicantDisplayName(c.profile)))}</div>
           <div>
             <div class="candidate-name-row">
-              <div class="candidate-name">${escapeHtml(c.profile.full_name||'Candidate')}</div>
+              <div class="candidate-name">${escapeHtml(applicantDisplayName(c.profile)||'Candidate')}</div>
               <span class="candidate-status ${statusClass}">${escapeHtml(statusText)}</span>
               ${focus?'<span class="new-label">From notification</span>':''}
             </div>
@@ -2397,9 +2396,9 @@ function openProfile(applicationId){
   document.getElementById('profile-modal').innerHTML=`
     <button class="modal-close" type="button" onclick="closeProfile()">✕</button>
     <div class="profile-head">
-      <div class="profile-avatar">${escapeHtml(getInitials(c.profile.full_name))}</div>
+      <div class="profile-avatar">${escapeHtml(getInitials(applicantDisplayName(c.profile)))}</div>
       <div>
-        <div class="profile-name">${escapeHtml(c.profile.full_name||'Candidate')}</div>
+        <div class="profile-name">${escapeHtml(applicantDisplayName(c.profile)||'Candidate')}</div>
         <div class="profile-role">Applied to ${escapeHtml(c.job.title||'this job')} · <span class="candidate-status ${statusClass}">${escapeHtml(statusText)}</span></div>
         ${email||phone?`<div class="contact">${[email,phone].filter(Boolean).map(escapeHtml).join(' · ')}</div>`:''}
       </div>
