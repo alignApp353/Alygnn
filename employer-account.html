@@ -3483,28 +3483,57 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   // when the ordinary company_members -> companies join is hidden by RLS.
   // Resolve the name of the authenticated workspace, not a personal display name.
   // This is read-only; it does not change ownership, permissions or job filters.
-  async function alygnnWorkspaceCompanyName(profile) {
+  async function alygnnWorkspaceCompanyName(profile, sessionUser) {
     const expectedId = String(teamAccess?.company_id || teamRuntime?.company_id || '').trim();
     const ownerId = String(workspaceOwnerId || '').trim();
+    const clean = value => String(value || '').trim();
+    const nameOf = row => clean(row?.company_name || row?.name || row?.legal_name);
+    const matches = row => {
+      const id = clean(row?.company_id || row?.id);
+      const owner = clean(row?.owner_user_id);
+      return !!id && (!expectedId || id === expectedId) && (!owner || owner === ownerId);
+    };
+    // The authenticated endpoint is already used on this page to verify company approval.
+    try {
+      const { data: authData } = await sb.auth.getSession();
+      const token = authData?.session?.access_token;
+      if (token && authData.session.user.id === sessionUser.id) {
+        const response = await fetch('/api/company/my-company', {
+          headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
+        });
+        if (response.ok) {
+          const payload = await response.json();
+          const row = payload?.company || payload?.data?.company || payload?.data || payload;
+          if (matches(row) && nameOf(row)) return nameOf(row);
+        }
+      }
+    } catch (error) { console.warn('Company API name lookup unavailable:', error); }
     try {
       const { data, error } = await sb.rpc('get_my_employer_company');
       if (!error && data) {
-        const rows = Array.isArray(data) ? data : [data];
-        const matches = rows.filter(row => {
-          const id = String(row?.company_id || row?.id || '').trim();
-          const owner = String(row?.owner_user_id || '').trim();
-          return !!id && (expectedId ? id === expectedId : !!ownerId && owner === ownerId)
-            && (!owner || owner === ownerId);
-        });
-        if (matches.length === 1) {
-          const name = String(matches[0].company_name || matches[0].name || '').trim();
-          if (name) return name;
-        }
+        const rows = (Array.isArray(data) ? data : [data]).filter(matches);
+        if (rows.length === 1 && nameOf(rows[0])) return nameOf(rows[0]);
       }
-    } catch (error) {
-      console.warn('Workspace company name lookup unavailable:', error);
+    } catch (error) { console.warn('Workspace name lookup unavailable:', error); }
+    const workspaceName = clean(teamAccess?.company_name || teamRuntime?.owner_profile?.company_name || profile?.company_name);
+    if (workspaceName) return workspaceName;
+    // Never use a teammate's personal metadata for the company's identity.
+    if (!isTeamMember && ownerId === sessionUser.id) {
+      const metadataName = clean(sessionUser.user_metadata?.company_name);
+      if (metadataName) return metadataName;
+      try {
+        const { data, error } = await sb.from('employers').select('company_name').eq('id', ownerId).maybeSingle();
+        if (!error && clean(data?.company_name)) return clean(data.company_name);
+      } catch (error) { console.warn('Legacy company name lookup unavailable:', error); }
     }
-    return String(teamAccess?.company_name || profile?.company_name || '').trim();
+    if (ownerId) {
+      try {
+        const { data, error } = await sb.rpc('get_public_company_profile', { target_employer: ownerId });
+        const row = Array.isArray(data) && data.length === 1 ? data[0] : data;
+        if (!error && clean(row?.company_name)) return clean(row.company_name);
+      } catch (error) { console.warn('Public company name lookup unavailable:', error); }
+    }
+    return '';
   }
 
   async function alygnnApprovedCompanyForUser(userId) {
@@ -3646,7 +3675,7 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       }
     }
 
-    const workspaceName = await alygnnWorkspaceCompanyName(profile);
+    const workspaceName = await alygnnWorkspaceCompanyName(profile, session.user);
     if (workspaceName) profile = { ...(profile || {}), company_name: workspaceName };
 
     currentProfile = profile || {
