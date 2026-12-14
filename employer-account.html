@@ -3481,6 +3481,32 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   // Use the canonical company resolver used by the Alygnn app. Its
   // SECURITY DEFINER implementation can see this employer's company even
   // when the ordinary company_members -> companies join is hidden by RLS.
+  // Resolve the name of the authenticated workspace, not a personal display name.
+  // This is read-only; it does not change ownership, permissions or job filters.
+  async function alygnnWorkspaceCompanyName(profile) {
+    const expectedId = String(teamAccess?.company_id || teamRuntime?.company_id || '').trim();
+    const ownerId = String(workspaceOwnerId || '').trim();
+    try {
+      const { data, error } = await sb.rpc('get_my_employer_company');
+      if (!error && data) {
+        const rows = Array.isArray(data) ? data : [data];
+        const matches = rows.filter(row => {
+          const id = String(row?.company_id || row?.id || '').trim();
+          const owner = String(row?.owner_user_id || '').trim();
+          return !!id && (expectedId ? id === expectedId : !!ownerId && owner === ownerId)
+            && (!owner || owner === ownerId);
+        });
+        if (matches.length === 1) {
+          const name = String(matches[0].company_name || matches[0].name || '').trim();
+          if (name) return name;
+        }
+      }
+    } catch (error) {
+      console.warn('Workspace company name lookup unavailable:', error);
+    }
+    return String(teamAccess?.company_name || profile?.company_name || '').trim();
+  }
+
   async function alygnnApprovedCompanyForUser(userId) {
     if (!userId) return false;
     try {
@@ -3620,6 +3646,9 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       }
     }
 
+    const workspaceName = await alygnnWorkspaceCompanyName(profile);
+    if (workspaceName) profile = { ...(profile || {}), company_name: workspaceName };
+
     currentProfile = profile || {
       employer_verified: false,
       verification_status: 'not_submitted'
@@ -3655,8 +3684,8 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     const instagramEl = document.getElementById('instagram-url');
     const facebookEl = document.getElementById('facebook-url');
 
-    const companyName = profile?.company_name || session.user.user_metadata?.company_name || '';
-    const displayName = companyName || profile?.full_name || session.user.user_metadata?.full_name || session.user.user_metadata?.name || '';
+    const companyName = profile?.company_name || '';
+    const displayName = companyName || 'Company';
 
     if (companyName) {
       companyNameEl.textContent = companyName;
