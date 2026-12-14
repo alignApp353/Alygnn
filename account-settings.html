@@ -389,6 +389,10 @@
   }
 
   async function init() {
+    const entryParams = new URLSearchParams(window.location.search);
+    if (entryParams.get('mode') === 'employer' && entryParams.get('from') !== 'employer-team') {
+      document.getElementById('back-link').href = 'employer-account.html?mode=employer';
+    }
     const { data: { session } } = await sb.auth.getSession();
     if (!session) {
       window.location.href = 'login.html';
@@ -400,6 +404,18 @@
 
     const initialParams = new URLSearchParams(window.location.search);
     let preferredMode = String(initialParams.get('mode') || '').toLowerCase();
+    // Explicit workspace context takes precedence over a stale stored mode.
+    const source = String(initialParams.get('from') || '').toLowerCase();
+    if (!preferredMode && (source === 'employer' || source === 'employer-team')) preferredMode = 'employer';
+    if (!preferredMode && document.referrer) {
+      try {
+        const ref = new URL(document.referrer);
+        if (ref.origin === window.location.origin) {
+          if (ref.pathname.endsWith('/employer-account.html')) preferredMode = 'employer';
+          else if (ref.pathname.endsWith('/account.html')) preferredMode = 'candidate';
+        }
+      } catch (_) {}
+    }
     if (!preferredMode) {
       try {
         preferredMode = String(
@@ -483,7 +499,7 @@
       backLink.href = 'employer-dashboard.html';
       backLink.textContent = '← Back to dashboard';
     } else {
-      backLink.href = role === 'employer' ? 'employer-account.html' : 'account.html';
+      backLink.href = (preferredMode === 'employer' || role === 'employer') ? 'employer-account.html?mode=employer' : 'account.html';
       backLink.textContent = '← Back to account';
     }
 
