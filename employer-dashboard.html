@@ -3256,6 +3256,32 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   // Use the canonical company resolver used by the Alygnn app. Its
   // SECURITY DEFINER implementation can see this employer's company even
   // when the ordinary company_members -> companies join is hidden by RLS.
+  // Resolve the name of the authenticated workspace, not a personal display name.
+  // This is read-only; it does not change ownership, permissions or job filters.
+  async function alygnnWorkspaceCompanyName(profile) {
+    const expectedId = String(teamAccess?.company_id || teamRuntime?.company_id || '').trim();
+    const ownerId = String(workspaceOwnerId || '').trim();
+    try {
+      const { data, error } = await sb.rpc('get_my_employer_company');
+      if (!error && data) {
+        const rows = Array.isArray(data) ? data : [data];
+        const matches = rows.filter(row => {
+          const id = String(row?.company_id || row?.id || '').trim();
+          const owner = String(row?.owner_user_id || '').trim();
+          return !!id && (expectedId ? id === expectedId : !!ownerId && owner === ownerId)
+            && (!owner || owner === ownerId);
+        });
+        if (matches.length === 1) {
+          const name = String(matches[0].company_name || matches[0].name || '').trim();
+          if (name) return name;
+        }
+      }
+    } catch (error) {
+      console.warn('Workspace company name lookup unavailable:', error);
+    }
+    return String(teamAccess?.company_name || profile?.company_name || '').trim();
+  }
+
   async function alygnnApprovedCompanyForUser(userId) {
     if (!userId) return false;
     try {
@@ -3339,6 +3365,18 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
 
     if (isTeamMember) {
       profile = teamRuntime?.owner_profile || {};
+      // Use the same company profile source as My Account for permitted teammates.
+      if (teamCan('company_edit')) {
+        try {
+          const result = await sb.rpc('get_my_company_account_profile');
+          if (!result.error && result.data?.profile &&
+              (!teamAccess?.company_id || String(result.data.company_id || '') === String(teamAccess.company_id))) {
+            profile = { ...profile, company_name: result.data.profile.company_name || profile.company_name };
+          }
+        } catch (error) { console.warn('Company name lookup unavailable:', error); }
+      }
+      const workspaceName = await alygnnWorkspaceCompanyName(profile);
+      if (workspaceName) profile = { ...profile, company_name: workspaceName };
       currentProfile = profile;
 
       employerVerified =
@@ -3405,6 +3443,8 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       }
 
       profile = ownerProfile || {};
+      const workspaceName = await alygnnWorkspaceCompanyName(profile);
+      if (workspaceName) profile = { ...profile, company_name: workspaceName };
       currentProfile = profile;
 
       employerVerified = approvedCompany || (
@@ -3414,10 +3454,7 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
 
       const displayName =
         profile?.company_name ||
-        profile?.full_name ||
-        authedUser.user_metadata?.full_name ||
-        authedUser.user_metadata?.name ||
-        authedUser.email || '';
+        'Company';
 
       document.getElementById('nav-user-name').textContent = displayName;
 
@@ -4180,7 +4217,7 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       try {
         const { data, error } = await sb.rpc('get_my_company_account_profile');
         if (!error && data?.profile) {
-          currentProfile = { ...(currentProfile || {}), ...data.profile };
+          currentProfile = { ...(currentProfile || {}), ...data.profile, company_name: currentProfile?.company_name || data.profile.company_name };
           if (String(currentProfile?.company_logo_url || '').trim()) return;
         }
       } catch (error) {
