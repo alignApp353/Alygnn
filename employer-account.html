@@ -2784,6 +2784,21 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     jobsBox.innerHTML = rowsHtml + moreHtml;
   }
 
+function applicantDisplayName(profile) {
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  const valid = value => { const name = clean(value); return name && !/^(candidate|applicant|unknown|n\/a)$/i.test(name) ? name : ''; };
+  const direct = valid(profile?.full_name);
+  if (direct) return direct;
+  let resume = profile?.resume_data;
+  if (typeof resume === 'string') {
+    try { resume = JSON.parse(resume); } catch (_) { resume = {}; }
+  }
+  if (!resume || typeof resume !== 'object') return '';
+  const personal = resume.personal || {};
+  const joined = obj => [clean(obj.first_name || obj.firstName), clean(obj.last_name || obj.lastName)].filter(Boolean).join(' ');
+  return [resume.name, resume.full_name, resume.fullName, personal.name, personal.full_name, personal.fullName, joined(personal), joined(resume)].map(valid).find(Boolean) || '';
+}
+
   let accountCandidates = [];
 
   async function loadCandidates() {
@@ -2874,7 +2889,7 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     const remaining = accountCandidates.length - visible.length;
 
     const rowsHtml = visible.map(c => {
-      const name = c.profile.full_name || 'Candidate';
+      const name = applicantDisplayName(c.profile) || 'Candidate';
       const jobTitle = c.job ? c.job.title : 'a job';
       const statusClass = c.status === 'accepted' ? 'status-accepted'
         : c.status === 'rejected' ? 'status-rejected' : '';
@@ -2921,7 +2936,7 @@ createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
 
   function renderCandidateModal(c) {
     const profile = c.profile;
-    const name = profile.full_name || 'Candidate';
+    const name = applicantDisplayName(profile) || 'Candidate';
     const initials = getInitials(name);
     const jobTitle = c.job ? c.job.title : 'a job';
     const resumePath = profile.resume_file_path;
