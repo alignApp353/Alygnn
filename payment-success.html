@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#F6F8F7">
+<title>Checkout confirmation | Alygnn</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Serif+Display&display=swap">
+<style>
+*{box-sizing:border-box} :root{color-scheme:light dark;--bg:#F6F8F7;--card:#fff;--text:#172333;--muted:#647282;--brand:#5D7FA3;--blue:#345F91;--sage:#8CB69B;--border:#DDE3E8;--good:#287A50;--soft:#EAF7EF}
+@media(prefers-color-scheme:dark){:root{--bg:#0B111A;--card:#121B27;--text:#F3F7FA;--muted:#A9B5C2;--brand:#91B6DB;--blue:#345F91;--border:#293545;--good:#80D8A4;--soft:#153024}}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'DM Sans',Arial,sans-serif;min-height:100vh;display:grid;place-items:center;padding:28px 18px max(28px,env(safe-area-inset-bottom))} main{max-width:480px;width:100%;text-align:center} .logo{font-family:'DM Serif Display',Georgia,serif;font-size:44px;color:var(--brand);letter-spacing:-1px;text-decoration:none;display:inline-block;margin:0 0 24px}.logo span{color:var(--sage)} .card{padding:32px 24px;border-radius:24px;border:1px solid var(--border);background:var(--card);box-shadow:0 12px 36px rgba(23,35,51,.06)} .symbol{width:66px;height:66px;display:grid;place-items:center;margin:0 auto 20px;border-radius:50%;background:var(--bg);color:var(--brand);font-size:32px}.symbol.confirmed{color:var(--good);background:var(--soft)} h1{font-family:'DM Serif Display',Georgia,serif;font-weight:400;font-size:32px;line-height:1.13;margin:0 0 12px} p{font-size:14px;line-height:1.65;color:var(--muted);margin:0 0 22px} .button{display:block;text-decoration:none;font:600 15px 'DM Sans',Arial,sans-serif;padding:15px 12px;border-radius:14px;border:1px solid var(--border);margin:10px 0;color:var(--text);width:100%;background:transparent;cursor:pointer}.primary{background:var(--blue);border-color:var(--blue);color:white}.secondary{color:var(--brand)} .small{font-size:12px;margin:20px 0 0}.download{color:var(--brand);font-weight:600}.footer{font-size:12px;color:var(--muted);margin:20px 0 0}[hidden]{display:none!important}
+</style>
+</head>
+<body><main><a class="logo" href="https://alygnn.com/">Alygnn<span>.</span></a><section class="card" aria-labelledby="heading"><div id="symbol" class="symbol" aria-hidden="true">…</div><div role="status" aria-live="polite"><h1 id="heading">Checking your payment.</h1><p id="copy">We’re confirming your checkout with our payment provider.</p></div><button type="button" class="button secondary" id="retry" hidden>Check payment status again</button><a class="button primary" href="alygnn://payment-return">Continue in the Alygnn app</a><a class="button secondary" href="https://alygnn.com/employer-dashboard.html">Continue on website</a><p class="small">Already have the app? You can also switch back to Alygnn from your browser. Website access may require signing in.</p><p class="small">Don't have the app? <a class="download" href="https://apps.apple.com/us/app/id6840499664">Download Alygnn on the App Store</a> when available.</p></section><p class="footer">Where opportunity meets talent.</p></main>
+<script>
+(function(){
+ const query=new URLSearchParams(location.search), id=query.get('session_id')||'', token=query.get('return_token')||'';
+ const heading=document.getElementById('heading'), copy=document.getElementById('copy'), symbol=document.getElementById('symbol'), retry=document.getElementById('retry');
+ function render(state){
+   const text={checking:['Checking your payment.','We’re confirming your checkout with our payment provider.','…'],confirmed:['Payment successful!','Your payment is confirmed. Return to Alygnn to refresh your hiring access.','✓'],pending:['Payment confirmation pending.','Your payment has not been confirmed yet. Check again or return to Alygnn. Do not pay again if you already completed checkout.','…'],expired:['Checkout expired.','Return to Alygnn to check your billing status before starting another purchase.','!'],cancelled:['Return to Alygnn.','You left checkout. You can return to the app or website to check your purchase status.','↩'],unverified:['Payment status unavailable.','We couldn’t verify this checkout. Return to Alygnn to check your billing status, or try again.','!']}[state];
+   heading.textContent=text[0];copy.textContent=text[1];symbol.textContent=text[2];symbol.classList.toggle('confirmed',state==='confirmed');retry.hidden=!(id&&token&&['pending','unverified'].includes(state));
+ }
+ let busy=false;
+ async function verify(){if(busy)return; if(!id||!token){render(query.get('cancelled')==='1'?'cancelled':'unverified');return;}busy=true;render('checking');try{const r=await fetch('/api/create-checkout-session',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({action:'verify_ios_payment_return',session_id:id,return_token:token})});const d=await r.json();render(r.ok&&['confirmed','pending','expired'].includes(d.status)?d.status:'unverified');}catch(_){render('unverified');}finally{busy=false;}}
+ retry.addEventListener('click',verify);verify();
+})();
+</script></body></html>
