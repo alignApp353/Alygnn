@@ -3727,12 +3727,52 @@ async function verifyIosZeroCardSetup({user,input,product}){
   return {setup,promo};
 }
 
+// Public browser return: a signed, short-lived capability tied to this Stripe session.
+// Returns payment status only; does not fulfill a purchase or expose account data.
+const returnCrypto = require('crypto');
+function paymentReturnSignature(payload) {
+  const secret = process.env.STRIPE_SECRET_KEY;
+  if (!secret) throw new Error('Payment verification unavailable.');
+  return returnCrypto.createHmac('sha256', secret).update('alygnn-ios-return-v1:' + payload).digest('hex');
+}
+function createPaymentReturnToken() {
+  const payload = String(Math.floor(Date.now()/1000)) + '.' + returnCrypto.randomBytes(24).toString('hex');
+  return payload + '.' + paymentReturnSignature(payload);
+}
+function validPaymentReturnToken(token) {
+  if (!/^\d{10}\.[a-f0-9]{48}\.[a-f0-9]{64}$/.test(token)) return false;
+  const [time, nonce, signature] = token.split('.');
+  const age = Math.floor(Date.now()/1000) - Number(time);
+  if (age < -60 || age > 48*3600) return false;
+  const expected = paymentReturnSignature(time + '.' + nonce);
+  return returnCrypto.timingSafeEqual(Buffer.from(signature,'hex'),Buffer.from(expected,'hex'));
+}
+async function publicIosPaymentReturn(req,res,input) {
+  res.setHeader('Cache-Control','no-store');
+  const id = String(input.session_id || '');
+  const token = String(input.return_token || '');
+  if (id.length > 250 || !/^cs_(?:live|test)_[A-Za-z0-9]+$/.test(id) || !validPaymentReturnToken(token))
+    return send(res,400,{status:'unverified'});
+  try {
+    const checkout = await manageStripe('GET','checkout/sessions/'+encodeURIComponent(id));
+    const meta = checkout.metadata || {};
+    if (meta.source !== 'ios_external_browser' || meta.payment_flow !== 'checkout' || meta.ios_return_token !== token)
+      return send(res,404,{status:'unverified'});
+    const confirmed = checkout.status === 'complete' && ['paid','no_payment_required'].includes(checkout.payment_status);
+    return send(res,200,{status:confirmed?'confirmed':checkout.status==='expired'?'expired':'pending'});
+  } catch (_) {
+    return send(res,503,{status:'unverified'});
+  }
+}
+
 module.exports = async function handler(req, res) {
   cors(res);
   if (req.method === 'OPTIONS') return send(res, 204, {});
   if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed.' });
 
   try {
+    const returnInput = parseBody(req);
+    if (returnInput.action === 'verify_ios_payment_return') return await publicIosPaymentReturn(req,res,returnInput);
     const token = bearer(req);
     if (!token) return send(res, 401, { error: 'Authentication required.' });
 
@@ -4180,10 +4220,19 @@ module.exports = async function handler(req, res) {
       return send(res,200,native);
     }
 
+    // Only external iOS Checkout requests get the new browser return page.
+    // Existing website and Android URLs are preserved exactly.
+    const iosBrowserReturn = metadata.source === 'ios_external_browser';
+    const returnToken = iosBrowserReturn ? createPaymentReturnToken() : '';
+    if (iosBrowserReturn) metadata.ios_return_token = returnToken;
     const params = {
       mode,
-      success_url: successUrl,
-      cancel_url: cancelUrl,
+      success_url: iosBrowserReturn
+        ? 'https://alygnn.com/payment-success.html?session_id={CHECKOUT_SESSION_ID}&return_token='+encodeURIComponent(returnToken)
+        : successUrl,
+      cancel_url: iosBrowserReturn
+        ? 'https://alygnn.com/payment-success.html?cancelled=1'
+        : cancelUrl,
       customer_email: user.email || undefined,
       'line_items[0][quantity]': quantity,
       'automatic_tax[enabled]': 'true',
@@ -4203,6 +4252,7 @@ module.exports = async function handler(req, res) {
 
     Object.entries(metadata).forEach(([key, value]) => {
       params[`metadata[${key}]`] = value;
+      if (key === 'ios_return_token') return;
       if (mode === 'subscription') params[`subscription_data[metadata][${key}]`] = value;
       else params[`payment_intent_data[metadata][${key}]`] = value;
     });
