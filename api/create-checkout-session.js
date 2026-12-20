@@ -1154,6 +1154,7 @@ async function scheduleDowngrade({employerId,ent,sub,currentPlan,targetPlan,bill
     'phases[0][items][0][price]':currentPrice,
     'phases[0][items][0][quantity]':currentQty,
     'phases[0][proration_behavior]':'none',
+    ...(sub.metadata?.alygnn_prepaid_upgrade_session && Number(sub.trial_end)>now && Number(sub.trial_end)===Number(end)?{'phases[0][trial_end]':end}:{}),
     'phases[0][metadata][employer_id]':employerId,
     'phases[0][metadata][product]':'job_plan',
     'phases[0][metadata][plan]':currentPlan,
@@ -1373,6 +1374,18 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     throw new Error('An existing Stripe subscription invoice is unpaid. Resolve or void it before starting a new upgrade to avoid duplicate charges.');
   const item=sub.items?.data?.[0];
   if(!item?.id)throw new Error('The existing Stripe subscription item could not be identified.');
+  const iosCross=input.source==='ios_external_browser';
+  if(iosCross){
+    // Test first against Stripe test-mode Prices and a separate test workspace.
+    if(!String(process.env.STRIPE_SECRET_KEY||'').startsWith('sk_test_')&&process.env.ALYGNN_IOS_CROSS_BILLING_LIVE_ENABLED!=='true')throw Object.assign(new Error('Immediate quarterly upgrades are pending Stripe test-mode validation. No payment has been started.'),{status:409});
+    if(sub.billing_mode?.type==='flexible'||(sub.collection_method&&sub.collection_method!=='charge_automatically'))throw Object.assign(new Error('This subscription billing configuration requires manual review before an immediate quarterly upgrade.'),{status:409});
+    const end=stripePeriodEndUnix(sub);
+    const priceId=typeof item.price==='string'?item.price:item.price?.id;
+    if(currentBilling!=='monthly'||billing!=='quarterly'||sub.items?.data?.length!==1||Number(item.quantity||1)!==1||priceId!==MANAGE_CATALOG.monthly[currentPlan]?.priceId||String(sub.metadata?.employer_id||'')!==String(employerId)||String(ent.stripe_plan_subscription_id||'')!==sub.id||!['active','trialing'].includes(sub.status))throw Object.assign(new Error('The current monthly subscription could not be verified.'),{status:409});
+    if(sub.schedule||sub.cancel_at_period_end||ent.pending_plan)throw Object.assign(new Error('Cancel the scheduled plan change or restore renewal in Billing before upgrading.'),{status:409});
+    if(!end||end<=Math.floor(Date.now()/1000)+2100)throw Object.assign(new Error('Your renewal is too close for an immediate quarterly upgrade. Try after renewal or schedule the change.'),{status:409});
+    if(existingInvoices.has_more)throw Object.assign(new Error('Unable to verify all open subscription invoices.'),{status:409});
+  }
   const targetPrice=await ensureRecurringPrice(targetPlan,billing);
   const quote=fixedCrossBillingQuote({ent,sub,targetPlan,billing});
   const upgradePriceId=await verifyCrossBillingDifferencePrice({ent,sub,targetPlan,billing,quote});
@@ -1412,6 +1425,16 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     throw Object.assign(new Error('Promotion code is invalid or expired.'),{status:400});
   if(resolvedPromo?.promotion?.id)params['discounts[0][promotion_code]']=resolvedPromo.promotion.id;
   else params.allow_promotion_codes='true';
+  if(iosCross){
+    params['metadata[current_price_id]']=typeof item.price==='string'?item.price:item.price.id;
+    params['metadata[current_period_end]']=String(stripePeriodEndUnix(sub));
+    params['metadata[quarterly_prepaid_upgrade]']='v1';
+    params['metadata[promotion_code]']=requestedPromo;
+    // Limit the checkout window to before the current monthly renewal.
+    params.expires_at=Math.floor(Date.now()/1000)+1860;
+    params['payment_method_types[0]']='card';
+    configureIosUpgradeReturn(params);
+  }
   const checkout=await stripeCreateCheckout(params);
   return {
     change:'upgrade_payment_required',effective:'after_payment',
@@ -2411,6 +2434,16 @@ async function syncCompletedPlanUpgradeCheckout({user,checkoutSessionId}){
     const error=new Error('The completed upgrade is missing subscription details.');error.status=409;throw error;
   }
   let sub=await manageStripe('GET','subscriptions/'+encodeURIComponent(subscriptionId));
+  if(meta.source==='ios_external_browser'&&meta.cross_billing_checkout==='true'){
+    const expectedId=CROSS_BILLING_PRICE_IDS[`${current}:monthly:${target}:quarterly`];
+    const expectedCents=MANAGE_CATALOG.quarterly?.[target]?.cents-MANAGE_CATALOG.monthly?.[current]?.cents;
+    const actualCustomer=typeof checkout.customer==='string'?checkout.customer:checkout.customer?.id;
+    const subCustomer=typeof sub.customer==='string'?sub.customer:sub.customer?.id;
+    if(meta.quarterly_prepaid_upgrade!=='v1'||meta.current_billing!=='monthly'||billing!=='quarterly'||!expectedId||meta.upgrade_price_id!==expectedId||Number(checkout.amount_subtotal)!==expectedCents||Number(meta.fixed_difference_cents)!==expectedCents||targetPrice!==MANAGE_CATALOG.quarterly[target].priceId||!actualCustomer||actualCustomer!==subCustomer||String(sub.metadata?.employer_id||'')!==String(user.id)||String(ent.stripe_plan_subscription_id||'')!==sub.id)throw Object.assign(new Error('The completed quarterly upgrade could not be verified. Contact Alygnn before retrying.'),{status:409});
+    const applied=sub.metadata?.alygnn_prepaid_upgrade_session===checkout.id&&subscriptionPlan(ent,sub)===target&&subscriptionBilling(ent,sub)===billing&&exactPlan(ent)===target&&billingPeriod(ent)===billing&&subscriptionIsActive(sub)&&Date.parse(ent.current_period_end)===stripePeriodEndUnix(sub)*1000;
+    if(!applied)return {ok:true,change:'upgrade_pending_activation',target_plan:target,billing_period:billing};
+    return {ok:true,change:'upgrade_applied',target_plan:target,billing_period:billing,already_applied:true};
+  }
   if(meta.source==='ios_external_browser'){
     const expected=fixedUpgradePrice(current,target,billing);
     const actualCustomer=typeof checkout.customer==='string'?checkout.customer:checkout.customer?.id;
@@ -2759,7 +2792,7 @@ async function runManageAction(res,user,input){
   ).toLowerCase();
   if(input.source==='ios_external_browser'){
     if(input.terms_accepted!==true||nativePaymentSheetRequested(input))return send(res,400,{error:'Confirm terms and use external checkout.'});
-    if(targetBilling!==currentBilling)return send(res,409,{error:'Immediate cross-cycle upgrades are not available through this checkout. Choose the current billing cycle.'});
+    if(targetBilling!==currentBilling && !(currentBilling==='monthly'&&targetBilling==='quarterly'&&targetCatalog[target].rank>Number(currentCatalog?.[current]?.rank||0)))return send(res,409,{error:'This billing-cycle change must be scheduled at renewal.'});
   }
 
 
@@ -2775,6 +2808,7 @@ async function runManageAction(res,user,input){
     const currentRank=Number(currentCatalog?.[current]?.rank||0);
     const targetRank=Number(targetCatalog?.[target]?.rank||0);
     const isImmediate=!['renewal','next_billing','next-renewal','scheduled'].includes(requestedTiming);
+    if(input.source==='ios_external_browser'&&targetBilling!==currentBilling&&isImmediate)return send(res,409,{error:'Immediate quarterly upgrades require a recurring Stripe subscription. This account has prepaid test access; schedule the change or use a Stripe test subscription.'});
     if(targetBilling===currentBilling && targetRank>currentRank && isImmediate){
       const promo=String(input.promotion_code||'').trim().toUpperCase();
       const resolved=promo?await resolvePromotionCode(promo):null;
