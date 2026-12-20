@@ -1496,7 +1496,7 @@ async function upgradeNow({employerId,ent,sub,targetPlan,billing,input={}}){
   }
   // No browser for a fully discounted immediate upgrade. Stripe first
   // records the coupon redemption on a paid $0 invoice, then we switch plans.
-  if(resolvedPromotion?.promotion?.id && amountDue===0){
+  if(input.source!=='ios_external_browser' && resolvedPromotion?.promotion?.id && amountDue===0){
     const paid=await confirmZeroUpgradeInvoice({
       employerId,
       userEmail:input.employer_email||null,
@@ -1612,6 +1612,9 @@ async function upgradeNow({employerId,ent,sub,targetPlan,billing,input={}}){
     if(amountDue>0)params[`payment_intent_data[metadata][${key}]`]=value;
   });
 
+  if(input.source==='ios_external_browser'){
+    configureIosUpgradeReturn(params);
+  }
   const checkout=await stripeCreateCheckout(params);
 
   return{
@@ -2383,6 +2386,7 @@ async function syncCompletedPlanUpgradeCheckout({user,checkoutSessionId}){
       if(exactPlan(ent)===target)return{ok:true,change:'upgrade_applied',target_plan:target,already_applied:true};
       const error=new Error('This account is no longer in test mode.');error.status=409;throw error;
     }
+    if(meta.source==='ios_external_browser' && (billingPeriod(ent)!==billing || Date.parse(ent.current_period_end)!==Date.parse(meta.current_period_end) || !entitlementLooksActive(ent)))throw Object.assign(new Error('The test access term changed or expired.'),{status:409});
     if(exactPlan(ent)!==current && exactPlan(ent)!==target){
       const error=new Error('The account plan changed since this checkout.');error.status=409;throw error;
     }
@@ -2407,6 +2411,14 @@ async function syncCompletedPlanUpgradeCheckout({user,checkoutSessionId}){
     const error=new Error('The completed upgrade is missing subscription details.');error.status=409;throw error;
   }
   let sub=await manageStripe('GET','subscriptions/'+encodeURIComponent(subscriptionId));
+  if(meta.source==='ios_external_browser'){
+    const expected=fixedUpgradePrice(current,target,billing);
+    const actualCustomer=typeof checkout.customer==='string'?checkout.customer:checkout.customer?.id;
+    const subCustomer=typeof sub.customer==='string'?sub.customer:sub.customer?.id;
+    if(!expected||meta.upgrade_price_id!==expected.priceId||targetPrice!==MANAGE_CATALOG[billing][target].priceId||Number(checkout.amount_subtotal)!==expected.cents||!actualCustomer||actualCustomer!==subCustomer||String(sub.metadata?.employer_id||'')!==String(user.id)||!subscriptionIsActive(sub)||subscriptionBilling(ent,sub)!==billing){
+      throw Object.assign(new Error('The completed upgrade does not match the current subscription. Contact Alygnn before retrying.'),{status:409});
+    }
+  }
   const livePlan=subscriptionPlan(ent,sub);
   const currentPrice=typeof sub?.items?.data?.[0]?.price==='string'
     ?sub.items.data[0].price:sub?.items?.data?.[0]?.price?.id;
@@ -2745,6 +2757,11 @@ async function runManageAction(res,user,input){
   const requestedTiming=String(
     input.effective||input.timing||input.change_timing||'immediate'
   ).toLowerCase();
+  if(input.source==='ios_external_browser'){
+    if(input.terms_accepted!==true||nativePaymentSheetRequested(input))return send(res,400,{error:'Confirm terms and use external checkout.'});
+    if(targetBilling!==currentBilling)return send(res,409,{error:'Immediate cross-cycle upgrades are not available through this checkout. Choose the current billing cycle.'});
+  }
+
 
   // Test plans have NO recurring Stripe subscription. Honor an explicit
   // immediate request instead of quietly scheduling it for the next billing
@@ -2787,6 +2804,20 @@ async function runManageAction(res,user,input){
         current_period_end:String(ent.current_period_end),
         promotion_code:promo,source:String(input.source||'capacitor_app')
       };
+      if(input.source==='ios_external_browser'){
+        if(!String(process.env.STRIPE_SECRET_KEY||'').startsWith('sk_test_')){
+          return send(res,409,{error:'This is a prepaid test-access plan, not a recurring Stripe subscription. To test hosted upgrades without a possible live charge, use a Stripe test-mode subscription or a real recurring employer subscription with a valid promo.'});
+        }
+        const params={mode:'payment',client_reference_id:user.id,
+          customer_email:user.email||undefined,
+          'line_items[0][price]':price.priceId,'line_items[0][quantity]':1,
+          'discounts[0][promotion_code]':resolved.promotion.id,
+          'automatic_tax[enabled]':'true',billing_address_collection:'auto'};
+        Object.entries(meta).forEach(([key,value])=>{if(value)params[`metadata[${key}]`]=String(value);});
+        configureIosUpgradeReturn(params);
+        const checkout=await stripeCreateCheckout(params);
+        return send(res,200,{ok:true,change:'upgrade_payment_required',checkout_url:checkout.url,checkout_session_id:checkout.id,target_plan:target,billing_period:targetBilling});
+      }
       // This account has test access but no paid recurring subscription.
       // Verify a genuine $0 Stripe invoice, then grant immediate TEST access.
       const paid=await confirmZeroUpgradeInvoice({
@@ -3793,6 +3824,14 @@ function validPaymentReturnToken(token) {
   if (age < -60 || age > 48*3600) return false;
   const expected = paymentReturnSignature(time + '.' + nonce);
   return returnCrypto.timingSafeEqual(Buffer.from(signature,'hex'),Buffer.from(expected,'hex'));
+}
+function configureIosUpgradeReturn(params){
+  const token=createPaymentReturnToken();
+  params.success_url='https://alygnn.com/payment-success.html?session_id={CHECKOUT_SESSION_ID}&return_token='+encodeURIComponent(token);
+  params.cancel_url='https://alygnn.com/payment-success.html?cancelled=1';
+  params['metadata[source]']='ios_external_browser';
+  params['metadata[payment_flow]']='checkout';
+  params['metadata[ios_return_token]']=token;
 }
 async function publicIosPaymentReturn(req,res,input) {
   res.setHeader('Cache-Control','no-store');
