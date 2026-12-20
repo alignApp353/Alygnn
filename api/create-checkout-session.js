@@ -3851,6 +3851,34 @@ async function publicIosPaymentReturn(req,res,input) {
   }
 }
 
+// Cancel only an authenticated employer's unpaid external iOS Checkout.
+// Stripe's expiration operation is the authority: never replace a completed
+// or ambiguous session, including when it completes during the expiration race.
+async function expireIosCheckout(user,sessionId){
+  const id=String(sessionId||'').trim();
+  const fail=(message,status=409)=>Object.assign(new Error(message),{status});
+  if(!/^cs_(?:live|test)_[A-Za-z0-9]+$/.test(id)||id.length>250)
+    throw fail('A valid checkout session is required.',400);
+  const path='checkout/sessions/'+encodeURIComponent(id);
+  const check=(checkout)=>{
+    const meta=checkout?.metadata||{};
+    if(String(meta.employer_id||'')!==String(user.id)||meta.source!=='ios_external_browser')
+      throw fail('This checkout cannot be canceled by this account.',403);
+    if(checkout.payment_status!=='unpaid'||!['open','expired'].includes(checkout.status))
+      throw fail('The previous checkout may have completed. Check Billing before starting another purchase.');
+    return checkout.status;
+  };
+  let checkout=await manageStripe('GET',path);
+  if(check(checkout)==='expired')return {status:'expired'};
+  try{checkout=await manageStripe('POST',path+'/expire',{});}
+  catch(error){
+    // A second read resolves concurrent expiration or payment; fail closed.
+    checkout=await manageStripe('GET',path);
+  }
+  if(check(checkout)!=='expired')throw fail('The previous checkout could not be canceled. Please try again later.');
+  return {status:'expired'};
+}
+
 module.exports = async function handler(req, res) {
   cors(res);
   if (req.method === 'OPTIONS') return send(res, 204, {});
@@ -3868,6 +3896,11 @@ module.exports = async function handler(req, res) {
     // Billing & plan management shares this existing Vercel function so the
     // Hobby deployment stays below the Serverless Function limit.
     const billingAction = String(input.action || '').toLowerCase();
+
+    if(billingAction==='expire_ios_checkout'){
+      res.setHeader('Cache-Control','no-store');
+      return send(res,200,await expireIosCheckout(user,input.checkout_session_id));
+    }
 
     if(billingAction==='prepare_ios_subscription_zero_setup'){
       const result=await prepareIosZeroSubscriptionSetup({user,input});
