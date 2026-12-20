@@ -833,6 +833,37 @@ async function resolveSubscription(employerId,ent){
   }
   return sub;
 }
+// Read the actual future phase of an attached Stripe plan schedule.
+// Never create, release or modify a schedule while reading billing status.
+function pendingFromStripeSchedule(schedule,sub,now=Math.floor(Date.now()/1000)){
+  if(!schedule||!['active','not_started'].includes(schedule.status))return null;
+  const attached=typeof schedule.subscription==='string'?schedule.subscription:schedule.subscription?.id;
+  if(attached!==sub?.id)return null;
+  const currentEnd=stripePeriodEndUnix(sub);
+  if(!currentEnd)return null;
+  const next=(schedule.phases||[]).filter(p=>Number(p.start_date)>now)
+    .sort((a,b)=>a.start_date-b.start_date)[0];
+  if(!next||Number(next.start_date)!==currentEnd||next.items?.length!==1)return null;
+  const price=typeof next.items[0].price==='string'?next.items[0].price:next.items[0].price?.id;
+  for(const [billing,plans] of Object.entries(MANAGE_CATALOG)){
+    for(const [plan,entry] of Object.entries(plans)){
+      if(price!==entry.priceId)continue;
+      if(plan===subscriptionPlan({},sub)&&billing===subscriptionBilling({},sub))return null;
+      return {pending_plan:plan,pending_billing_period:billing,
+        pending_plan_effective_at:new Date(Number(next.start_date)*1000).toISOString()};
+    }
+  }
+  return null;
+}
+async function readStripePendingPlan(ent,sub){
+  if(!subscriptionIsActive(sub))return ent;
+  const id=typeof sub.schedule==='string'?sub.schedule:sub.schedule?.id;
+  if(!id)return ent;
+  const schedule=await manageStripe('GET','subscription_schedules/'+encodeURIComponent(id));
+  const pending=pendingFromStripeSchedule(schedule,sub);
+  return pending?{...ent,...pending}:ent;
+}
+
 function subscriptionSummary(ent,sub){
   const rawPlan=subscriptionPlan(ent,sub);
   const rawBilling=subscriptionBilling(ent,sub);
@@ -1145,6 +1176,12 @@ async function scheduleDowngrade({employerId,ent,sub,currentPlan,targetPlan,bill
     pending_billing_period:billing,
     pending_plan_effective_at:new Date(end*1000).toISOString()
   });
+  const saved=await getEntitlement(employerId);
+  if(saved.pending_plan!==targetPlan||saved.pending_billing_period!==billing||
+     Date.parse(saved.pending_plan_effective_at)!==end*1000){
+    const error=new Error('Stripe schedule was requested but the database change could not be verified. Open Billing before retrying.');
+    error.status=409;throw error;
+  }
   return {change:'plan_change_scheduled',effective_at:new Date(end*1000).toISOString(),schedule_id:scheduleId,billing_period:billing};
 }
 function planLegacyName(plan){
@@ -2492,6 +2529,11 @@ async function runManageAction(res,user,input){
      * earlier test downgrade. That must never make a Free account look as
      * though Launch (or another plan) will start automatically.
      */
+    try{
+      ent=await readStripePendingPlan(ent,sub);
+    }catch(error){
+      console.warn('Could not verify Stripe plan schedule:',error?.message||error);
+    }
     let planSummary=subscriptionSummary(ent,sub);
 
     const hasStalePendingPlan=
@@ -2797,6 +2839,11 @@ async function runManageAction(res,user,input){
       pending_plan_effective_at:effectiveAt,
       plan_change_updated_at:new Date().toISOString()
     });
+    const saved=await getEntitlement(user.id);
+    if(saved.pending_plan!==target||saved.pending_billing_period!==targetBilling||
+       Date.parse(saved.pending_plan_effective_at)!==Date.parse(effectiveAt)){
+      return send(res,409,{error:'The test-plan change could not be verified in Supabase. Check Billing before retrying.'});
+    }
     return send(res,200,{
       ok:true,
       change:'plan_change_scheduled',
