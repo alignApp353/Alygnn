@@ -1397,12 +1397,13 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
   const sandbox=String(process.env.STRIPE_SECRET_KEY||'').startsWith('sk_test_');
   const pilotEmployer=String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim();
   const pilot=validatedGrowthScale&&!sandbox&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pilotEmployer)&&String(employerId)===pilotEmployer;
+  const releasedGrowthScale=validatedGrowthScale&&!sandbox&&!pilot&&process.env.ALYGNN_IOS_CROSS_BILLING_LIVE_ENABLED==='true';
   if(iosCross){
     // Only Growth Monthly -> Scale Quarterly passed the real Stripe-only sandbox test.
     // Keep the live gate until the app/webhook/database integration is validated.
     // The existing opt-in can enable only the tested transition, not Launch transitions.
-    if(!sandbox&&!pilot&&(!validatedGrowthScale||process.env.ALYGNN_IOS_CROSS_BILLING_LIVE_ENABLED!=='true'))throw Object.assign(new Error('Immediate quarterly upgrades are pending Stripe test-mode validation. No payment has been started.'),{status:409});
-    if((sub.billing_mode?.type==='flexible'&&!(validatedGrowthScale&&(pilot||sandbox)))||(sub.collection_method&&sub.collection_method!=='charge_automatically'))throw Object.assign(new Error('This subscription billing configuration requires manual review before an immediate quarterly upgrade.'),{status:409});
+    if(!sandbox&&!pilot&&!releasedGrowthScale)throw Object.assign(new Error('Immediate quarterly upgrades are pending Stripe test-mode validation. No payment has been started.'),{status:409});
+    if((sub.billing_mode?.type==='flexible'&&!(validatedGrowthScale&&(pilot||sandbox||releasedGrowthScale)))||(sub.collection_method&&sub.collection_method!=='charge_automatically'))throw Object.assign(new Error('This subscription billing configuration requires manual review before an immediate quarterly upgrade.'),{status:409});
     const end=stripePeriodEndUnix(sub);
     const priceId=typeof item.price==='string'?item.price:item.price?.id;
     if(currentBilling!=='monthly'||billing!=='quarterly'||sub.items?.data?.length!==1||Number(item.quantity||1)!==1||priceId!==MANAGE_CATALOG.monthly[currentPlan]?.priceId||String(sub.metadata?.employer_id||'')!==String(employerId)||String(ent.stripe_plan_subscription_id||'')!==sub.id||!['active','trialing'].includes(sub.status))throw Object.assign(new Error('The current monthly subscription could not be verified.'),{status:409});
@@ -1485,6 +1486,7 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     params['metadata[current_period_end]']=String(stripePeriodEndUnix(sub));
     params['metadata[quarterly_prepaid_upgrade]']='v1';
     if(validatedGrowthScale&&sub.billing_mode?.type==='flexible')params['metadata[flexible_quarterly_pilot]']='v1';
+    if(releasedGrowthScale)params['metadata[quarterly_release_route]']='growth_monthly_to_scale_quarterly_v1';
     params['metadata[promotion_code]']=requestedPromo;
     // Limit the checkout window to before the current monthly renewal.
     params.expires_at=Math.floor(Date.now()/1000)+1860;
@@ -1509,7 +1511,7 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     if(prior.some(s=>s.status==='complete'))throw Object.assign(new Error('An upgrade checkout already completed. Return to Billing for activation; do not pay again.'),{status:409});
     const open=prior.find(s=>s.status==='open');
     if(open){
-      if(open.url&&open.payment_status==='unpaid'&&String(open.metadata?.promotion_code||'')===requestedPromo&&open.metadata?.target_price_id===targetPrice&&(sub.billing_mode?.type!=='flexible'||open.metadata?.flexible_quarterly_pilot==='v1'))checkout=open;
+      if(open.url&&open.payment_status==='unpaid'&&String(open.metadata?.promotion_code||'')===requestedPromo&&open.metadata?.target_price_id===targetPrice&&(sub.billing_mode?.type!=='flexible'||open.metadata?.flexible_quarterly_pilot==='v1')&&(!releasedGrowthScale||open.metadata?.quarterly_release_route==='growth_monthly_to_scale_quarterly_v1'))checkout=open;
       else throw Object.assign(new Error('An upgrade checkout is already open. Cancel it before changing your promotion or starting a new payment.'),{status:409});
     }
     if(!checkout){
