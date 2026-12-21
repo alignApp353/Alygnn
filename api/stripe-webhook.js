@@ -314,6 +314,16 @@ function prepaidQuarterEnd(completedAt){
   const max=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate();
   d.setUTCDate(Math.min(day,max));return Math.floor(d.getTime()/1000);
 }
+function verifyFlexibleQuarterPreview(preview,end){
+  const lines=preview?.lines?.data;
+  if(!Array.isArray(lines)||!lines.length||preview.lines.has_more||
+     preview.currency!=='usd'||!Number.isSafeInteger(preview.amount_due)||preview.amount_due<0||
+     lines.some(l=>!Number.isSafeInteger(l.amount)||l.amount<0||
+        (l.amount>0&&(!Number.isSafeInteger(l.period?.start)||l.period.start<end)))||
+     ![0,170000].includes(preview.subtotal))
+    throw new Error('Flexible quarterly invoice preview needs review. Do not start another payment.');
+}
+
 async function fulfillIosCrossUpgrade(session,completedAt){
   const m=session.metadata||{}, employerId=m.employer_id;
   const from=m.current_plan,target=m.target_plan,expected=IOS_CROSS_UPGRADES[`${from}:${target}`];
@@ -337,11 +347,14 @@ async function fulfillIosCrossUpgrade(session,completedAt){
   const customer=typeof sub.customer==='string'?sub.customer:sub.customer?.id;
   const paidCustomer=typeof session.customer==='string'?session.customer:session.customer?.id;
   if(!customer||customer!==paidCustomer||sub.metadata?.employer_id!==employerId||!item)throw new Error('Quarterly upgrade ownership mismatch.');
+  if(m.flexible_quarterly_pilot==='v1'&&(!validatedGrowthScale||sub.billing_mode?.type!=='flexible'||
+     !(session.livemode===false||(session.livemode===true&&session.amount_total===0&&String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim()===employerId))))
+    throw new Error('Flexible quarterly upgrade is not authorized for this account.');
   if(sub.metadata?.alygnn_prepaid_upgrade_session===session.id){
     // Replay: never reset the term or overwrite a later plan change.
     if(price!==targetPrice||sub.metadata?.plan!==target||sub.metadata?.billing!=='quarterly')return;
   }else{
-    if(price!==m.current_price_id||sub.metadata?.plan!==from||sub.metadata?.billing!=='monthly'||stripePeriodEndUnix(sub)!==Number(m.current_period_end)||sub.items.data.length!==1||Number(item.quantity||1)!==1||!['active','trialing'].includes(sub.status)||sub.schedule||sub.cancel_at_period_end||sub.pending_update||sub.billing_mode?.type==='flexible'||(sub.collection_method&&sub.collection_method!=='charge_automatically')||(sub.discounts||[]).length)throw new Error('Subscription changed after checkout; manual reconciliation required. Do not charge again.');
+    if(price!==m.current_price_id||sub.metadata?.plan!==from||sub.metadata?.billing!=='monthly'||stripePeriodEndUnix(sub)!==Number(m.current_period_end)||sub.items.data.length!==1||Number(item.quantity||1)!==1||!['active','trialing'].includes(sub.status)||sub.schedule||sub.cancel_at_period_end||sub.pending_update||(sub.billing_mode?.type==='flexible'&&!(validatedGrowthScale&&m.flexible_quarterly_pilot==='v1'&&(session.livemode===false||(session.livemode===true&&String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim()===employerId&&session.amount_total===0))))||(sub.collection_method&&sub.collection_method!=='charge_automatically')||(sub.discounts||[]).length)throw new Error('Subscription changed after checkout; manual reconciliation required. Do not charge again.');
     if(validatedGrowthScale){
       if(sub.cancel_at||sub.pause_collection||sub.pending_invoice_item_interval)throw new Error('Quarterly subscription changed after checkout; manual review required.');
       const pending=await stripeGet(`invoiceitems?customer=${encodeURIComponent(customer)}&pending=true&limit=1`);
@@ -349,17 +362,43 @@ async function fulfillIosCrossUpgrade(session,completedAt){
     }
     const end=prepaidQuarterEnd(completedAt);
     if(end<=Math.floor(Date.now()/1000)+3600)throw new Error('Quarterly upgrade completion too old; manual review required.');
+    let priorInvoices=null;
+    if(sub.billing_mode?.type==='flexible'){
+      const preview=await stripePost('invoices/create_preview',{
+        subscription:id,'subscription_details[items][0][id]':item.id,
+        'subscription_details[items][0][price]':targetPrice,'subscription_details[items][0][quantity]':1,
+        'subscription_details[proration_behavior]':'none','subscription_details[trial_end]':end
+      });
+      verifyFlexibleQuarterPreview(preview,end);
+      const invoices=await stripeGet(`invoices?subscription=${encodeURIComponent(id)}&limit=100`);
+      if(invoices.has_more||!Array.isArray(invoices.data))throw new Error('Unable to verify prior invoices.');
+      priorInvoices=new Set(invoices.data.map(i=>i.id));
+    }
     const updated=await stripePost(`subscriptions/${encodeURIComponent(id)}`,{
       'items[0][id]':item.id,'items[0][price]':targetPrice,'items[0][quantity]':1,
       proration_behavior:'none',trial_end:end,
       'metadata[employer_id]':employerId,'metadata[product]':'job_plan','metadata[plan]':target,'metadata[billing]':'quarterly',
       'metadata[alygnn_prepaid_upgrade_session]':session.id,'metadata[alygnn_prepaid_upgrade_end]':String(end)
     },{'Idempotency-Key':'alygnn-prepaid-quarter-'+session.id});
+    if(priorInvoices){
+      const invoices=await stripeGet(`invoices?subscription=${encodeURIComponent(id)}&limit=100`);
+      if(invoices.has_more||!Array.isArray(invoices.data)||invoices.data.some(i=>!priorInvoices.has(i.id)&&(i.total!==0||i.amount_due!==0)))
+        throw new Error('Unexpected quarterly invoice after update; reconcile in Stripe before retrying.');
+    }
     if(Number(updated.trial_end)!==end)throw new Error('Stripe did not confirm the new prepaid renewal boundary.');
     if(validatedGrowthScale&&(Number(updated.billing_cycle_anchor)!==end||updated.items?.data?.[0]?.price?.id!==targetPrice))throw new Error('Stripe did not confirm the quarterly plan and billing anchor.');
     sub=await livePlanSubscription(id);
     if(sub.metadata?.alygnn_prepaid_upgrade_session!==session.id||stripePeriodEndUnix(sub)!==end)throw new Error('Quarterly renewal boundary could not be verified.');
     if(validatedGrowthScale&&(Number(sub.billing_cycle_anchor)!==end||sub.items?.data?.[0]?.price?.id!==targetPrice))throw new Error('Updated quarterly plan or billing anchor could not be verified.');
+  }
+  if(m.flexible_quarterly_pilot==='v1'){
+    const end=Number(sub.metadata?.alygnn_prepaid_upgrade_end);
+    if(!Number.isSafeInteger(end)||sub.billing_mode?.type!=='flexible')throw new Error('Flexible quarterly renewal could not be verified.');
+    if(Math.floor(Date.now()/1000)<end){
+      const invoices=await stripeGet(`invoices?subscription=${encodeURIComponent(id)}&created[gte]=${Number(completedAt)}&limit=100`);
+      if(invoices.has_more||!Array.isArray(invoices.data)||invoices.data.some(i=>i.total!==0||i.amount_due!==0))
+        throw new Error('Unexpected invoice during prepaid quarterly term; manual review required.');
+    }
   }
   if(!['active','trialing'].includes(livePlanStatus(sub)))throw new Error('Updated quarterly subscription is not active.');
   await upsertPlan({employerId,plan:target,billing:'quarterly',status:livePlanStatus(sub),periodEnd:stripePeriodEndUnix(sub),subscription:sub});
