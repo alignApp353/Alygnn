@@ -197,7 +197,7 @@ function fixedUpgradePrice(currentPlan,targetPlan,billing){
   }[key]||null;
 }
 
-async function stripeCreateCheckout(params) {
+async function stripeCreateCheckout(params, extraHeaders = {}) {
   const secret = process.env.STRIPE_SECRET_KEY;
   if (!secret) throw new Error('STRIPE_SECRET_KEY is not configured.');
 
@@ -211,7 +211,8 @@ async function stripeCreateCheckout(params) {
     method: 'POST',
     headers: {
       Authorization: 'Bearer ' + secret,
-      'Content-Type': 'application/x-www-form-urlencoded'
+      'Content-Type': 'application/x-www-form-urlencoded',
+      ...extraHeaders
     },
     body
   });
@@ -1375,9 +1376,15 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
   const item=sub.items?.data?.[0];
   if(!item?.id)throw new Error('The existing Stripe subscription item could not be identified.');
   const iosCross=input.source==='ios_external_browser';
+  const validatedGrowthScale=iosCross&&currentPlan==='growth'&&currentBilling==='monthly'&&targetPlan==='scale'&&billing==='quarterly';
+  const sandbox=String(process.env.STRIPE_SECRET_KEY||'').startsWith('sk_test_');
+  const pilotEmployer=String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim();
+  const pilot=validatedGrowthScale&&!sandbox&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pilotEmployer)&&String(employerId)===pilotEmployer;
   if(iosCross){
-    // Test first against Stripe test-mode Prices and a separate test workspace.
-    if(!String(process.env.STRIPE_SECRET_KEY||'').startsWith('sk_test_')&&process.env.ALYGNN_IOS_CROSS_BILLING_LIVE_ENABLED!=='true')throw Object.assign(new Error('Immediate quarterly upgrades are pending Stripe test-mode validation. No payment has been started.'),{status:409});
+    // Only Growth Monthly -> Scale Quarterly passed the real Stripe-only sandbox test.
+    // Keep the live gate until the app/webhook/database integration is validated.
+    // The existing opt-in can enable only the tested transition, not Launch transitions.
+    if(!sandbox&&!pilot&&(!validatedGrowthScale||process.env.ALYGNN_IOS_CROSS_BILLING_LIVE_ENABLED!=='true'))throw Object.assign(new Error('Immediate quarterly upgrades are pending Stripe test-mode validation. No payment has been started.'),{status:409});
     if(sub.billing_mode?.type==='flexible'||(sub.collection_method&&sub.collection_method!=='charge_automatically'))throw Object.assign(new Error('This subscription billing configuration requires manual review before an immediate quarterly upgrade.'),{status:409});
     const end=stripePeriodEndUnix(sub);
     const priceId=typeof item.price==='string'?item.price:item.price?.id;
@@ -1385,8 +1392,21 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     if(sub.schedule||sub.cancel_at_period_end||ent.pending_plan)throw Object.assign(new Error('Cancel the scheduled plan change or restore renewal in Billing before upgrading.'),{status:409});
     if(!end||end<=Math.floor(Date.now()/1000)+2100)throw Object.assign(new Error('Your renewal is too close for an immediate quarterly upgrade. Try after renewal or schedule the change.'),{status:409});
     if(existingInvoices.has_more)throw Object.assign(new Error('Unable to verify all open subscription invoices.'),{status:409});
+    if(validatedGrowthScale){
+      if(sub.metadata?.plan!=='growth'||sub.metadata?.billing!=='monthly'||sub.cancel_at||sub.pause_collection||sub.pending_invoice_item_interval)
+        throw Object.assign(new Error('The current Stripe subscription needs review before this upgrade.'),{status:409});
+      const linkedCustomer=stripeCustomerId(sub,ent);
+      if(!linkedCustomer||!String(linkedCustomer).startsWith('cus_'))throw Object.assign(new Error('The current Stripe customer could not be verified.'),{status:409});
+      const pending=await manageStripe('GET','invoiceitems',{customer:linkedCustomer,pending:'true',limit:1});
+      if(pending.has_more||(pending.data||[]).length)throw Object.assign(new Error('Pending invoice items must be resolved before upgrading.'),{status:409});
+    }
   }
   const targetPrice=await ensureRecurringPrice(targetPlan,billing);
+  if(validatedGrowthScale){
+    const price=await manageStripe('GET','prices/'+encodeURIComponent(targetPrice));
+    if(price.id!==targetPrice||price.active!==true||price.currency!=='usd'||price.type!=='recurring'||price.unit_amount!==target.cents||price.recurring?.interval!=='month'||price.recurring?.interval_count!==3)
+      throw Object.assign(new Error('The destination Scale Quarterly Price does not match the $1,700 three-month plan.'),{status:409});
+  }
   const quote=fixedCrossBillingQuote({ent,sub,targetPlan,billing});
   const upgradePriceId=await verifyCrossBillingDifferencePrice({ent,sub,targetPlan,billing,quote});
   const customerId=stripeCustomerId(sub,ent);
@@ -1423,6 +1443,15 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
   const resolvedPromo=requestedPromo?await resolvePromotionCode(requestedPromo):null;
   if(requestedPromo&&!resolvedPromo?.promotion?.id)
     throw Object.assign(new Error('Promotion code is invalid or expired.'),{status:400});
+  if(pilot){
+    if(!resolvedPromo?.promotion?.id||Number(resolvedPromo.coupon?.percent_off)!==100)throw Object.assign(new Error('This controlled quarterly test requires a valid 100% promotion code.'),{status:409});
+    const applicable=resolvedPromo.coupon?.applies_to?.products;
+    if(Array.isArray(applicable)&&applicable.length){
+      const p=await manageStripe('GET','prices/'+encodeURIComponent(upgradePriceId));
+      const product=typeof p.product==='string'?p.product:p.product?.id;
+      if(!applicable.includes(product))throw Object.assign(new Error('The promotion does not cover the quarterly upgrade product.'),{status:409});
+    }
+  }
   if(resolvedPromo?.promotion?.id)params['discounts[0][promotion_code]']=resolvedPromo.promotion.id;
   else params.allow_promotion_codes='true';
   if(iosCross){
@@ -1435,7 +1464,38 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     params['payment_method_types[0]']='card';
     configureIosUpgradeReturn(params);
   }
-  const checkout=await stripeCreateCheckout(params);
+  let checkout;
+  if(validatedGrowthScale){
+    // Prevent multiple payable checkouts for the same source subscription term.
+    // Stripe's idempotency key also covers simultaneous first requests.
+    const prior=[];
+    let cursor;
+    for(let page=0;page<10;page++){
+      const list=await manageStripe('GET','checkout/sessions',{customer:customerId,limit:100,starting_after:cursor});
+      const rows=Array.isArray(list.data)?list.data:[];
+      prior.push(...rows.filter(s=>s.metadata?.quarterly_prepaid_upgrade==='v1'&&s.metadata?.subscription_id===sub.id&&s.metadata?.current_period_end===String(stripePeriodEndUnix(sub))));
+      if(!list.has_more){cursor=null;break;}
+      cursor=rows[rows.length-1]?.id;
+      if(!cursor)throw Object.assign(new Error('Could not verify previous upgrade orders.'),{status:409});
+    }
+    if(cursor)throw Object.assign(new Error('Too many prior orders to verify safely. Contact support.'),{status:409});
+    if(prior.some(s=>s.status==='complete'))throw Object.assign(new Error('An upgrade checkout already completed. Return to Billing for activation; do not pay again.'),{status:409});
+    const open=prior.find(s=>s.status==='open');
+    if(open){
+      if(open.url&&open.payment_status==='unpaid'&&String(open.metadata?.promotion_code||'')===requestedPromo&&open.metadata?.target_price_id===targetPrice)checkout=open;
+      else throw Object.assign(new Error('An upgrade checkout is already open. Cancel it before changing your promotion or starting a new payment.'),{status:409});
+    }
+    if(!checkout){
+      if(prior.some(s=>s.status!=='expired'))throw Object.assign(new Error('Could not safely verify the previous upgrade checkout.'),{status:409});
+      const last=prior[0]?.id||'first';
+      const key='alygnn-ios-growth-scale-quarter-'+sub.id+'-'+stripePeriodEndUnix(sub)+'-'+last;
+      checkout=await stripeCreateCheckout(params,{'Idempotency-Key':key});
+    }
+  }else checkout=await stripeCreateCheckout(params);
+  if(pilot&&(checkout.amount_total!==0||checkout.amount_subtotal!==125100)){
+    if(checkout.status==='open')await manageStripe('POST','checkout/sessions/'+encodeURIComponent(checkout.id)+'/expire',{});
+    throw Object.assign(new Error('Controlled test requires a confirmed zero-dollar checkout. No checkout link was returned.'),{status:409});
+  }
   return {
     change:'upgrade_payment_required',effective:'after_payment',
     amount_due_now_cents:quote.amount_due_now_cents,
