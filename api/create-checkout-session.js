@@ -1359,6 +1359,23 @@ function fixedCrossBillingQuote({ent,sub,targetPlan,billing,previewOnly=false}){
     tax_note:'Applicable taxes are confirmed on the Stripe invoice.'};
 }
 
+// Flexible pilot: a preview is read-only; fail closed on unexpected invoice lines.
+function flexibleQuarterEnd(timestamp){
+  const d=new Date(timestamp*1000), day=d.getUTCDate();
+  d.setUTCDate(1);d.setUTCMonth(d.getUTCMonth()+3);
+  d.setUTCDate(Math.min(day,new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate()));
+  return Math.floor(d.getTime()/1000);
+}
+function verifyFlexibleQuarterPreview(preview,end){
+  const lines=preview?.lines?.data;
+  if(!Array.isArray(lines)||!lines.length||preview.lines.has_more||
+     preview.currency!=='usd'||!Number.isSafeInteger(preview.amount_due)||preview.amount_due<0||
+     lines.some(l=>!Number.isSafeInteger(l.amount)||l.amount<0||
+        (l.amount>0&&(!Number.isSafeInteger(l.period?.start)||l.period.start<end)))||
+     ![0,170000].includes(preview.subtotal))
+    throw new Error('Flexible quarterly invoice preview needs review. Do not start another payment.');
+}
+
 async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,input={}}){
   const currentPlan=subscriptionPlan(ent,sub);
   const currentBilling=subscriptionBilling(ent,sub);
@@ -1385,7 +1402,7 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     // Keep the live gate until the app/webhook/database integration is validated.
     // The existing opt-in can enable only the tested transition, not Launch transitions.
     if(!sandbox&&!pilot&&(!validatedGrowthScale||process.env.ALYGNN_IOS_CROSS_BILLING_LIVE_ENABLED!=='true'))throw Object.assign(new Error('Immediate quarterly upgrades are pending Stripe test-mode validation. No payment has been started.'),{status:409});
-    if(sub.billing_mode?.type==='flexible'||(sub.collection_method&&sub.collection_method!=='charge_automatically'))throw Object.assign(new Error('This subscription billing configuration requires manual review before an immediate quarterly upgrade.'),{status:409});
+    if((sub.billing_mode?.type==='flexible'&&!(validatedGrowthScale&&(pilot||sandbox)))||(sub.collection_method&&sub.collection_method!=='charge_automatically'))throw Object.assign(new Error('This subscription billing configuration requires manual review before an immediate quarterly upgrade.'),{status:409});
     const end=stripePeriodEndUnix(sub);
     const priceId=typeof item.price==='string'?item.price:item.price?.id;
     if(currentBilling!=='monthly'||billing!=='quarterly'||sub.items?.data?.length!==1||Number(item.quantity||1)!==1||priceId!==MANAGE_CATALOG.monthly[currentPlan]?.priceId||String(sub.metadata?.employer_id||'')!==String(employerId)||String(ent.stripe_plan_subscription_id||'')!==sub.id||!['active','trialing'].includes(sub.status))throw Object.assign(new Error('The current monthly subscription could not be verified.'),{status:409});
@@ -1406,6 +1423,15 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     const price=await manageStripe('GET','prices/'+encodeURIComponent(targetPrice));
     if(price.id!==targetPrice||price.active!==true||price.currency!=='usd'||price.type!=='recurring'||price.unit_amount!==target.cents||price.recurring?.interval!=='month'||price.recurring?.interval_count!==3)
       throw Object.assign(new Error('The destination Scale Quarterly Price does not match the $1,700 three-month plan.'),{status:409});
+  }
+  if(validatedGrowthScale&&sub.billing_mode?.type==='flexible'){
+    const end=flexibleQuarterEnd(Math.floor(Date.now()/1000));
+    const preview=await manageStripe('POST','invoices/create_preview',{
+      subscription:sub.id,'subscription_details[items][0][id]':item.id,
+      'subscription_details[items][0][price]':targetPrice,'subscription_details[items][0][quantity]':1,
+      'subscription_details[proration_behavior]':'none','subscription_details[trial_end]':end
+    });
+    verifyFlexibleQuarterPreview(preview,end);
   }
   const quote=fixedCrossBillingQuote({ent,sub,targetPlan,billing});
   const upgradePriceId=await verifyCrossBillingDifferencePrice({ent,sub,targetPlan,billing,quote});
@@ -1458,6 +1484,7 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     params['metadata[current_price_id]']=typeof item.price==='string'?item.price:item.price.id;
     params['metadata[current_period_end]']=String(stripePeriodEndUnix(sub));
     params['metadata[quarterly_prepaid_upgrade]']='v1';
+    if(validatedGrowthScale&&sub.billing_mode?.type==='flexible')params['metadata[flexible_quarterly_pilot]']='v1';
     params['metadata[promotion_code]']=requestedPromo;
     // Limit the checkout window to before the current monthly renewal.
     params.expires_at=Math.floor(Date.now()/1000)+1860;
@@ -1482,7 +1509,7 @@ async function crossBillingUpgradeNow({employerId,ent,sub,targetPlan,billing,inp
     if(prior.some(s=>s.status==='complete'))throw Object.assign(new Error('An upgrade checkout already completed. Return to Billing for activation; do not pay again.'),{status:409});
     const open=prior.find(s=>s.status==='open');
     if(open){
-      if(open.url&&open.payment_status==='unpaid'&&String(open.metadata?.promotion_code||'')===requestedPromo&&open.metadata?.target_price_id===targetPrice)checkout=open;
+      if(open.url&&open.payment_status==='unpaid'&&String(open.metadata?.promotion_code||'')===requestedPromo&&open.metadata?.target_price_id===targetPrice&&(sub.billing_mode?.type!=='flexible'||open.metadata?.flexible_quarterly_pilot==='v1'))checkout=open;
       else throw Object.assign(new Error('An upgrade checkout is already open. Cancel it before changing your promotion or starting a new payment.'),{status:409});
     }
     if(!checkout){
