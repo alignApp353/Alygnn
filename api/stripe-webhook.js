@@ -319,6 +319,15 @@ async function fulfillIosCrossUpgrade(session,completedAt){
   const from=m.current_plan,target=m.target_plan,expected=IOS_CROSS_UPGRADES[`${from}:${target}`];
   const id=m.subscription_id, targetPrice=IOS_CROSS_QUARTERLY[target];
   if(session.mode!=='payment'||session.status!=='complete'||!['paid','no_payment_required'].includes(session.payment_status)||m.quarterly_prepaid_upgrade!=='v1'||m.current_billing!=='monthly'||m.billing!=='quarterly'||!expected||!id||!m.subscription_item_id||m.target_price_id!==targetPrice||m.current_price_id!==IOS_CROSS_MONTHLY[from]||m.upgrade_price_id!==expected.price||Number(session.amount_subtotal)!==expected.cents||Number(m.fixed_difference_cents)!==expected.cents||session.currency!=='usd')throw new Error('Invalid completed quarterly upgrade; manual review required.');
+  const validatedGrowthScale=from==='growth'&&target==='scale';
+  if(validatedGrowthScale){
+    const lines=await stripeGet(`checkout/sessions/${encodeURIComponent(session.id)}/line_items?limit=2`);
+    const line=lines.data?.[0];
+    if(lines.has_more||lines.data?.length!==1||line?.price?.id!==expected.price||Number(line.quantity)!==1||Number(line.amount_subtotal)!==expected.cents)
+      throw new Error('Quarterly upgrade checkout item could not be verified.');
+    if(!Number.isSafeInteger(session.amount_total)||session.amount_total<0||
+      (session.payment_status==='no_payment_required'&&session.amount_total!==0))throw new Error('Quarterly upgrade payment amount could not be verified.');
+  }
   const entResponse=await fetch(`${supabaseBase()}/rest/v1/employer_entitlements?employer_id=eq.${encodeURIComponent(employerId)}&select=stripe_plan_subscription_id`,{headers:serviceHeaders()});
   const entRows=await entResponse.json();
   if(!entResponse.ok||entRows?.[0]?.stripe_plan_subscription_id!==id)throw new Error('Quarterly upgrade subscription is no longer linked; manual review required.');
@@ -333,6 +342,11 @@ async function fulfillIosCrossUpgrade(session,completedAt){
     if(price!==targetPrice||sub.metadata?.plan!==target||sub.metadata?.billing!=='quarterly')return;
   }else{
     if(price!==m.current_price_id||sub.metadata?.plan!==from||sub.metadata?.billing!=='monthly'||stripePeriodEndUnix(sub)!==Number(m.current_period_end)||sub.items.data.length!==1||Number(item.quantity||1)!==1||!['active','trialing'].includes(sub.status)||sub.schedule||sub.cancel_at_period_end||sub.pending_update||sub.billing_mode?.type==='flexible'||(sub.collection_method&&sub.collection_method!=='charge_automatically')||(sub.discounts||[]).length)throw new Error('Subscription changed after checkout; manual reconciliation required. Do not charge again.');
+    if(validatedGrowthScale){
+      if(sub.cancel_at||sub.pause_collection||sub.pending_invoice_item_interval)throw new Error('Quarterly subscription changed after checkout; manual review required.');
+      const pending=await stripeGet(`invoiceitems?customer=${encodeURIComponent(customer)}&pending=true&limit=1`);
+      if(pending.has_more||(pending.data||[]).length)throw new Error('Pending invoice items found after checkout; manual review required.');
+    }
     const end=prepaidQuarterEnd(completedAt);
     if(end<=Math.floor(Date.now()/1000)+3600)throw new Error('Quarterly upgrade completion too old; manual review required.');
     const updated=await stripePost(`subscriptions/${encodeURIComponent(id)}`,{
@@ -342,8 +356,10 @@ async function fulfillIosCrossUpgrade(session,completedAt){
       'metadata[alygnn_prepaid_upgrade_session]':session.id,'metadata[alygnn_prepaid_upgrade_end]':String(end)
     },{'Idempotency-Key':'alygnn-prepaid-quarter-'+session.id});
     if(Number(updated.trial_end)!==end)throw new Error('Stripe did not confirm the new prepaid renewal boundary.');
+    if(validatedGrowthScale&&(Number(updated.billing_cycle_anchor)!==end||updated.items?.data?.[0]?.price?.id!==targetPrice))throw new Error('Stripe did not confirm the quarterly plan and billing anchor.');
     sub=await livePlanSubscription(id);
     if(sub.metadata?.alygnn_prepaid_upgrade_session!==session.id||stripePeriodEndUnix(sub)!==end)throw new Error('Quarterly renewal boundary could not be verified.');
+    if(validatedGrowthScale&&(Number(sub.billing_cycle_anchor)!==end||sub.items?.data?.[0]?.price?.id!==targetPrice))throw new Error('Updated quarterly plan or billing anchor could not be verified.');
   }
   if(!['active','trialing'].includes(livePlanStatus(sub)))throw new Error('Updated quarterly subscription is not active.');
   await upsertPlan({employerId,plan:target,billing:'quarterly',status:livePlanStatus(sub),periodEnd:stripePeriodEndUnix(sub),subscription:sub});
