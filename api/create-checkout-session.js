@@ -1777,6 +1777,28 @@ function normalizePaymentMethod(pm){
   };
 }
 
+// Display-only: Stripe uses a trial boundary for a prepaid quarterly upgrade.
+// Keep genuine trial invoices and the original Stripe receipt untouched.
+function billingInvoiceDescription(invoice,sub){
+  const line=invoice?.lines?.data?.[0];
+  const original=line?.description||invoice?.description||null;
+  if(invoice?.billing_reason!=='subscription_update'||invoice?.status!=='paid'||
+     Number(invoice.total)!==0||Number(invoice.amount_paid)!==0||
+     !/^free trial\b/i.test(String(original||''))||invoice.lines?.has_more||
+     invoice.lines?.data?.length!==1)return original;
+  const ref=invoice.parent?.subscription_details?.subscription??invoice.subscription;
+  const subscriptionId=typeof ref==='string'?ref:ref?.id;
+  const snapshot=invoice.parent?.subscription_details?.metadata??invoice.subscription_details?.metadata;
+  const priceRef=line?.pricing?.price_details?.price??line?.price;
+  const priceId=typeof priceRef==='string'?priceRef:priceRef?.id;
+  const plan=Object.keys(MANAGE_CATALOG.quarterly).find(key=>MANAGE_CATALOG.quarterly[key].priceId===priceId);
+  if(!subscriptionId||!plan)return original;
+  const matches=m=>!!m?.alygnn_prepaid_upgrade_session&&m.billing==='quarterly'&&m.plan===plan&&
+    Number(m.alygnn_prepaid_upgrade_end)>0&&Number(m.alygnn_prepaid_upgrade_end)===Number(line?.period?.end);
+  if(!matches(snapshot)&&!(sub?.id===subscriptionId&&matches(sub.metadata)))return original;
+  return `${plan.charAt(0).toUpperCase()+plan.slice(1)} Quarterly — prepaid term (no additional charge)`;
+}
+
 async function customerSnapshot(customerId,sub){
   if(!customerId)return {
     customer_id:null,
@@ -1859,10 +1881,7 @@ async function customerSnapshot(customerId,sub){
         currency:String(invoice.currency||'usd').toLowerCase(),
         hosted_invoice_url:invoice.hosted_invoice_url||null,
         invoice_pdf:invoice.invoice_pdf||null,
-        description:
-          invoice.lines?.data?.[0]?.description ||
-          invoice.description ||
-          null,
+        description:billingInvoiceDescription(invoice,sub),
         payment_kind:'invoice'
       };
     });
@@ -1885,6 +1904,7 @@ function oneTimePaymentLabel(product,metadata={}){
   if(key==='weekly_slot')return 'Weekly Job Slot';
   if(key==='additional_slot'||key==='single_job')return 'Second Job Slot';
   if(key==='plan_upgrade'){
+    if(metadata?.quarterly_prepaid_upgrade==='v1'&&metadata?.current_plan==='growth'&&metadata?.target_plan==='scale'&&metadata?.current_billing==='monthly'&&metadata?.billing==='quarterly')return 'Growth → Scale Quarterly Upgrade';
     const target=String(metadata?.target_plan||metadata?.plan||'').trim();
     return target
       ? `Plan upgrade to ${target.charAt(0).toUpperCase()+target.slice(1)}`
