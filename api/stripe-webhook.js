@@ -330,6 +330,11 @@ async function fulfillIosCrossUpgrade(session,completedAt){
   const id=m.subscription_id, targetPrice=IOS_CROSS_QUARTERLY[target];
   if(session.mode!=='payment'||session.status!=='complete'||!['paid','no_payment_required'].includes(session.payment_status)||m.quarterly_prepaid_upgrade!=='v1'||m.current_billing!=='monthly'||m.billing!=='quarterly'||!expected||!id||!m.subscription_item_id||m.target_price_id!==targetPrice||m.current_price_id!==IOS_CROSS_MONTHLY[from]||m.upgrade_price_id!==expected.price||Number(session.amount_subtotal)!==expected.cents||Number(m.fixed_difference_cents)!==expected.cents||session.currency!=='usd')throw new Error('Invalid completed quarterly upgrade; manual review required.');
   const validatedGrowthScale=from==='growth'&&target==='scale';
+  // Checkout stamps this server-controlled marker only when the scoped release is enabled.
+  // Do not consult the current toggle during fulfillment: already-paid orders must survive rollback.
+  const releasedGrowthScale=validatedGrowthScale&&session.livemode===true&&m.quarterly_release_route==='growth_monthly_to_scale_quarterly_v1';
+  if(m.quarterly_release_route&&!releasedGrowthScale)throw new Error('Invalid quarterly release route.');
+  const flexibleAuthorized=validatedGrowthScale&&(session.livemode===false||releasedGrowthScale||(session.livemode===true&&session.amount_total===0&&String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim()===employerId));
   if(validatedGrowthScale){
     const lines=await stripeGet(`checkout/sessions/${encodeURIComponent(session.id)}/line_items?limit=2`);
     const line=lines.data?.[0];
@@ -348,13 +353,13 @@ async function fulfillIosCrossUpgrade(session,completedAt){
   const paidCustomer=typeof session.customer==='string'?session.customer:session.customer?.id;
   if(!customer||customer!==paidCustomer||sub.metadata?.employer_id!==employerId||!item)throw new Error('Quarterly upgrade ownership mismatch.');
   if(m.flexible_quarterly_pilot==='v1'&&(!validatedGrowthScale||sub.billing_mode?.type!=='flexible'||
-     !(session.livemode===false||(session.livemode===true&&session.amount_total===0&&String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim()===employerId))))
+     !flexibleAuthorized))
     throw new Error('Flexible quarterly upgrade is not authorized for this account.');
   if(sub.metadata?.alygnn_prepaid_upgrade_session===session.id){
     // Replay: never reset the term or overwrite a later plan change.
-    if(price!==targetPrice||sub.metadata?.plan!==target||sub.metadata?.billing!=='quarterly')return;
+    if(price!==targetPrice||sub.metadata?.plan!==target||sub.metadata?.billing!=='quarterly'||sub.schedule||sub.cancel_at_period_end)return;
   }else{
-    if(price!==m.current_price_id||sub.metadata?.plan!==from||sub.metadata?.billing!=='monthly'||stripePeriodEndUnix(sub)!==Number(m.current_period_end)||sub.items.data.length!==1||Number(item.quantity||1)!==1||!['active','trialing'].includes(sub.status)||sub.schedule||sub.cancel_at_period_end||sub.pending_update||(sub.billing_mode?.type==='flexible'&&!(validatedGrowthScale&&m.flexible_quarterly_pilot==='v1'&&(session.livemode===false||(session.livemode===true&&String(process.env.ALYGNN_QUARTERLY_TEST_EMPLOYER_ID||'').trim()===employerId&&session.amount_total===0))))||(sub.collection_method&&sub.collection_method!=='charge_automatically')||(sub.discounts||[]).length)throw new Error('Subscription changed after checkout; manual reconciliation required. Do not charge again.');
+    if(price!==m.current_price_id||sub.metadata?.plan!==from||sub.metadata?.billing!=='monthly'||stripePeriodEndUnix(sub)!==Number(m.current_period_end)||sub.items.data.length!==1||Number(item.quantity||1)!==1||!['active','trialing'].includes(sub.status)||sub.schedule||sub.cancel_at_period_end||sub.pending_update||(sub.billing_mode?.type==='flexible'&&!(m.flexible_quarterly_pilot==='v1'&&flexibleAuthorized))||(sub.collection_method&&sub.collection_method!=='charge_automatically')||(sub.discounts||[]).length)throw new Error('Subscription changed after checkout; manual reconciliation required. Do not charge again.');
     if(validatedGrowthScale){
       if(sub.cancel_at||sub.pause_collection||sub.pending_invoice_item_interval)throw new Error('Quarterly subscription changed after checkout; manual review required.');
       const pending=await stripeGet(`invoiceitems?customer=${encodeURIComponent(customer)}&pending=true&limit=1`);
