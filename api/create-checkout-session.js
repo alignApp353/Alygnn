@@ -201,6 +201,18 @@ async function stripeCreateCheckout(params, extraHeaders = {}) {
   const secret = process.env.STRIPE_SECRET_KEY;
   if (!secret) throw new Error('STRIPE_SECRET_KEY is not configured.');
 
+  // Generate official post-purchase Stripe invoices for iOS hosted one-time
+  // weekly slots and plan upgrades. Leave other platforms and recurring billing alone.
+  if (params.mode === 'payment' && params['metadata[source]'] === 'ios_external_browser' &&
+      ['weekly_slot', 'plan_upgrade'].includes(params['metadata[product]'])) {
+    params = { ...params, 'invoice_creation[enabled]': 'true' };
+    // Stripe requires a Customer for invoice creation. Reuse the existing
+    // customer on upgrades; otherwise let Checkout create one if necessary.
+    if (!params.customer) params.customer_creation = 'always';
+    params['invoice_creation[invoice_data][metadata][employer_id]'] = params['metadata[employer_id]'];
+    params['invoice_creation[invoice_data][metadata][product]'] = params['metadata[product]'];
+  }
+
   const body = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === '') continue;
