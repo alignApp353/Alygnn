@@ -2191,8 +2191,29 @@ async function employerHostedOneTimeCheckouts(user,knownCustomerIds=[]){
 
   const jobIds=[...sessions.values()].map(c=>c.metadata?.job_id).filter(Boolean);
   const jobs=await employerJobSnapshot(jobIds);
-  return [...sessions.values()].map(checkout=>{
+  // A completed Checkout is already verified against the employer metadata above.
+  // Fetch existing receipt documents only; never create a charge or invoice here.
+  return Promise.all([...sessions.values()].map(async checkout=>{
     const meta=checkout.metadata||{};
+    const invoiceId=typeof checkout.invoice==='string'?checkout.invoice:checkout.invoice?.id;
+    const intentId=typeof checkout.payment_intent==='string'?checkout.payment_intent:checkout.payment_intent?.id;
+    let invoice=typeof checkout.invoice==='object'?checkout.invoice:null;
+    let receiptUrl=null;
+    try{
+      if(invoiceId&&!invoice?.hosted_invoice_url&&!invoice?.invoice_pdf){
+        invoice=await manageStripe('GET','invoices/'+encodeURIComponent(invoiceId));
+      }
+    }catch(error){console.warn('Could not retrieve Checkout invoice:',error?.message||error);}
+    if(intentId&&!invoice?.hosted_invoice_url&&!invoice?.invoice_pdf){
+      try{
+        // Stripe only supports one value for this expansion in manageStripe.
+        const intent=await manageStripe('GET','payment_intents/'+encodeURIComponent(intentId),{'expand[]':'latest_charge'});
+        const charge=typeof intent.latest_charge==='string'
+          ?await manageStripe('GET','charges/'+encodeURIComponent(intent.latest_charge))
+          :intent.latest_charge;
+        if(charge?.paid===true)receiptUrl=charge.receipt_url||null;
+      }catch(error){console.warn('Could not retrieve Checkout charge receipt:',error?.message||error);}
+    }
     const product=String(meta.product||'').toLowerCase();
     const jobId=String(meta.job_id||'').trim()||null;
     const job=jobId?jobs.get(jobId):null;
@@ -2202,6 +2223,9 @@ async function employerHostedOneTimeCheckouts(user,knownCustomerIds=[]){
     const discount=Number(checkout.total_details?.amount_discount||0);
     return {
       id:checkout.id,checkout_session_id:checkout.id,
+      stripe_invoice_id:invoiceId||null,
+      hosted_invoice_url:invoice?.hosted_invoice_url||null,
+      invoice_pdf:invoice?.invoice_pdf||null,receipt_url:receiptUrl,
       payment_intent_id:typeof checkout.payment_intent==='string'?checkout.payment_intent:checkout.payment_intent?.id||null,
       created:checkout.created?new Date(Number(checkout.created)*1000).toISOString():null,
       status:'succeeded',currency:String(checkout.currency||'usd').toLowerCase(),
@@ -2211,7 +2235,7 @@ async function employerHostedOneTimeCheckouts(user,knownCustomerIds=[]){
       job_id:jobId,job_title:job?.title||null,job_status:job?.status||null,
       boosted_until:job?.boosted_until||null,days:Number.parseInt(meta.days||'0',10)||0
     };
-  });
+  }));
 }
 
 async function billingAccountSummary(user,ent,planSub,secondSub){
