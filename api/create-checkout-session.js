@@ -1794,6 +1794,7 @@ function normalizePaymentMethod(pm){
 // Display-only: Stripe uses a trial boundary for a prepaid quarterly upgrade.
 // Keep genuine trial invoices and the original Stripe receipt untouched.
 function billingInvoiceDescription(invoice,sub){
+  if(invoice?.metadata?.alygnn_receipt_kind==='historical_zero_v1')return String(invoice.description||'Alygnn historical purchase').replace(/ — historical \$0 purchase$/,'');
   const line=invoice?.lines?.data?.[0];
   const original=line?.description||invoice?.description||null;
   if(invoice?.billing_reason!=='subscription_update'||invoice?.status!=='paid'||
@@ -2127,6 +2128,27 @@ async function teamSeatBillingCustomerIds(employerId){
 // Read-only history of hosted one-time Checkouts, including $0 promo orders.
 // Stripe may create a different Customer for each Checkout. Email is used only
 // for discovery: ownership is ALWAYS checked against Checkout metadata.
+// Historical $0 invoices are issued explicitly by an administrator, never by
+// a billing-history request. Verify the exact Checkout and invoice metadata.
+async function historicalCheckoutInvoice(checkout,employerId,knownCustomerIds){
+  const meta=checkout.metadata||{};
+  if(meta.source!=='ios_external_browser'||!['weekly_slot','plan_upgrade'].includes(meta.product)||
+     checkout.amount_total!==0||checkout.payment_status!=='no_payment_required'||
+     checkout.currency!=='usd'||checkout.invoice||!/^cs_(live|test)_[A-Za-z0-9]+$/.test(checkout.id)||
+     !/^[A-Za-z0-9-]+$/.test(employerId))return null;
+  const query=`metadata['alygnn_receipt_checkout']:'${checkout.id}' AND metadata['alygnn_receipt_employer']:'${employerId}'`;
+  const result=await manageStripe('GET','invoices/search',{query,limit:10});
+  const customer=typeof checkout.customer==='string'?checkout.customer:checkout.customer?.id;
+  const allowed=new Set([customer,...knownCustomerIds].filter(Boolean));
+  const matches=(result.data||[]).filter(i=>
+    i.metadata?.alygnn_receipt_checkout===checkout.id&&i.metadata?.alygnn_receipt_employer===employerId&&
+    i.metadata?.alygnn_receipt_kind==='historical_zero_v1'&&i.livemode===checkout.livemode&&
+    allowed.has(typeof i.customer==='string'?i.customer:i.customer?.id)&&
+    i.status==='paid'&&i.currency==='usd'&&i.total===0&&i.amount_due===0&&i.amount_paid===0&&
+    i.hosted_invoice_url);
+  return matches.length===1?matches[0]:null;
+}
+
 async function employerHostedOneTimeCheckouts(user,knownCustomerIds=[]){
   const employerId=String(user?.id||'').trim();
   if(!employerId)return [];
@@ -2207,7 +2229,7 @@ async function employerHostedOneTimeCheckouts(user,knownCustomerIds=[]){
   // Fetch existing receipt documents only; never create a charge or invoice here.
   return Promise.all([...sessions.values()].map(async checkout=>{
     const meta=checkout.metadata||{};
-    const invoiceId=typeof checkout.invoice==='string'?checkout.invoice:checkout.invoice?.id;
+    let invoiceId=typeof checkout.invoice==='string'?checkout.invoice:checkout.invoice?.id;
     const intentId=typeof checkout.payment_intent==='string'?checkout.payment_intent:checkout.payment_intent?.id;
     let invoice=typeof checkout.invoice==='object'?checkout.invoice:null;
     let receiptUrl=null;
@@ -2216,6 +2238,12 @@ async function employerHostedOneTimeCheckouts(user,knownCustomerIds=[]){
         invoice=await manageStripe('GET','invoices/'+encodeURIComponent(invoiceId));
       }
     }catch(error){console.warn('Could not retrieve Checkout invoice:',error?.message||error);}
+    if(!invoiceId){
+      try{
+        const historical=await historicalCheckoutInvoice(checkout,employerId,knownCustomerIds);
+        if(historical){invoice=historical;invoiceId=historical.id;}
+      }catch(error){console.warn('Could not look up historical Checkout invoice:',error?.message||error);}
+    }
     if(intentId&&!invoice?.hosted_invoice_url&&!invoice?.invoice_pdf){
       try{
         // Stripe only supports one value for this expansion in manageStripe.
