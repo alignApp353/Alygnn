@@ -211,7 +211,7 @@ async function upsertPlan({ employerId, plan, billing, status, periodEnd, subscr
     current_period_end: periodEnd ? new Date(periodEnd * 1000).toISOString() : null,
     slot_limit: paidAccess ? info.slots : 1,
     billing_period: billing || null,
-    ...(subscription?.metadata?.alygnn_prepaid_upgrade_session?{plan_amount_cents:({monthly:{launch:29900,growth:44900,scale:64900},quarterly:{launch:75000,growth:114000,scale:170000}}[billing]?.[plan]||null)}:{}),
+    ...(paidAccess&&subscription?.metadata?.product==='job_plan'&&subscription?.metadata?.employer_id===employerId&&subscription?.metadata?.plan===plan&&subscription?.metadata?.billing===billing&&subscription?.items?.data?.length===1&&Number(subscription.items.data[0].quantity||1)===1&&Number(subscription.items.data[0].price?.unit_amount)===({monthly:{launch:29900,growth:44900,scale:64900},quarterly:{launch:75000,growth:114000,scale:170000}}[billing]?.[plan])&&subscription.items.data[0].price?.currency==='usd'&&subscription.items.data[0].price?.recurring?.interval==='month'&&Number(subscription.items.data[0].price?.recurring?.interval_count)===(billing==='quarterly'?3:1)?{plan_amount_cents:subscription.items.data[0].price.unit_amount}:{}),
     test_mode: false,
     test_plan: paidAccess ? plan : null,
     urgently_hiring: paidAccess && info.urgent,
