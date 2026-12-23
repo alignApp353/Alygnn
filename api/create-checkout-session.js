@@ -2133,7 +2133,7 @@ async function teamSeatBillingCustomerIds(employerId){
 async function historicalCheckoutInvoice(checkout,employerId,knownCustomerIds){
   const meta=checkout.metadata||{};
   if(meta.source!=='ios_external_browser'||!['weekly_slot','plan_upgrade'].includes(meta.product)||
-     checkout.amount_total!==0||checkout.payment_status!=='no_payment_required'||
+     checkout.amount_total!==0||!['paid','no_payment_required'].includes(checkout.payment_status)||
      checkout.currency!=='usd'||checkout.invoice||!/^cs_(live|test)_[A-Za-z0-9]+$/.test(checkout.id)||
      !/^[A-Za-z0-9-]+$/.test(employerId))return null;
   const query=`metadata['alygnn_receipt_checkout']:'${checkout.id}' AND metadata['alygnn_receipt_employer']:'${employerId}'`;
