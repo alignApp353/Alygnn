@@ -868,13 +868,48 @@ function pendingFromStripeSchedule(schedule,sub,now=Math.floor(Date.now()/1000))
   }
   return null;
 }
-async function readStripePendingPlan(ent,sub){
-  if(!subscriptionIsActive(sub))return ent;
+async function readStripePendingPlan(ent,sub,employerId,canPersist=false){
+  if(!subscriptionIsActive(sub)||sub.metadata?.employer_id!==employerId||
+     ent?.stripe_plan_subscription_id!==sub.id||ent?.test_mode===true)return ent;
   const id=typeof sub.schedule==='string'?sub.schedule:sub.schedule?.id;
-  if(!id)return ent;
-  const schedule=await manageStripe('GET','subscription_schedules/'+encodeURIComponent(id));
-  const pending=pendingFromStripeSchedule(schedule,sub);
-  return pending?{...ent,...pending}:ent;
+  if(id){
+    const schedule=await manageStripe('GET','subscription_schedules/'+encodeURIComponent(id));
+    const pending=pendingFromStripeSchedule(schedule,sub);
+    return pending?{...ent,...pending,pending_change_state:'scheduled'}:{...ent,pending_change_state:'unverified'};
+  }
+  // A Stripe pending invoice or cancellation is not a removed plan schedule.
+  if(sub.pending_update||sub.cancel_at_period_end||sub.cancel_at)return {...ent,pending_change_state:'unverified'};
+  const target=String(ent?.pending_plan||'').toLowerCase();
+  const targetBilling=String(ent?.pending_billing_period||'').toLowerCase();
+  const current=MANAGE_CATALOG[subscriptionBilling(ent,sub)]?.[subscriptionPlan(ent,sub)];
+  const item=sub.items?.data?.[0];
+  const price=typeof item?.price==='string'?item.price:item?.price?.id;
+  const end=stripePeriodEndUnix(sub);
+  // Only repair the exact renewal-shaped fields written by scheduleDowngrade.
+  // Checkout fulfillment and the duplicate-order guard remain independent.
+  if(!current||price!==current.priceId||sub.items?.data?.length!==1||!end||
+     !MANAGE_CATALOG[targetBilling]?.[target]||
+     Date.parse(ent.pending_plan_effective_at)!==end*1000)return {...ent,pending_change_state:'unverified'};
+  const cleared={pending_plan:null,pending_billing_period:null,pending_plan_effective_at:null,stripe_plan_schedule_id:null};
+  if(canPersist){
+    // Re-read Stripe immediately before the conditional database write.
+    const fresh=await manageStripe('GET','subscriptions/'+encodeURIComponent(sub.id));
+    const freshPrice=fresh.items?.data?.[0]?.price;
+    if(fresh.metadata?.employer_id!==employerId||fresh.schedule||fresh.pending_update||fresh.cancel_at||fresh.cancel_at_period_end||
+       !subscriptionIsActive(fresh)||stripePeriodEndUnix(fresh)!==end||
+       (typeof freshPrice==='string'?freshPrice:freshPrice?.id)!==price)return {...ent,pending_change_state:'unverified'};
+    const url=new URL(manageBase()+'/rest/v1/employer_entitlements');
+    for(const [key,value] of Object.entries({employer_id:employerId,stripe_plan_subscription_id:sub.id,pending_plan:ent.pending_plan,pending_billing_period:ent.pending_billing_period,pending_plan_effective_at:ent.pending_plan_effective_at,updated_at:ent.updated_at})){
+      if(value==null)return {...ent,pending_change_state:'unverified'};
+      url.searchParams.set(key,'eq.'+value);
+    }
+    const r=await fetch(url,{method:'PATCH',headers:manageServiceHeaders({Prefer:'return=representation'}),body:JSON.stringify({...cleared,updated_at:new Date().toISOString(),plan_change_updated_at:new Date().toISOString()})});
+    if(!r.ok)throw new Error('Could not reconcile removed Stripe schedule.');
+    const rows=await r.json();
+    if(!Array.isArray(rows)||rows.length!==1)return {...ent,pending_change_state:'unverified'};
+    return {...rows[0],pending_change_state:'none'};
+  }
+  return {...ent,...cleared,pending_change_state:'none'};
 }
 
 function subscriptionSummary(ent,sub){
@@ -895,6 +930,7 @@ function subscriptionSummary(ent,sub){
     slot_limit:p ? Number(p.slots||0)+1 : 1,
     plan_slot_limit:p?.slots??0,
     included_free_slot_count:1,
+    pending_change_state:ent?.pending_change_state||(ent?.test_mode===true&&!sub?'scheduled':'unverified'),
     pending_plan:ent?.pending_plan||null,
     pending_billing_period:ent?.pending_billing_period||null,
     pending_plan_effective_at:ent?.pending_plan_effective_at||null,
@@ -2748,7 +2784,7 @@ async function runManageAction(res,user,input){
      * though Launch (or another plan) will start automatically.
      */
     try{
-      ent=await readStripePendingPlan(ent,sub);
+      ent=await readStripePendingPlan(ent,sub,user.id,context.isOwner);
     }catch(error){
       console.warn('Could not verify Stripe plan schedule:',error?.message||error);
     }
@@ -2947,6 +2983,8 @@ async function runManageAction(res,user,input){
   if(action!=='change_plan'){
     return send(res,400,{error:'Unknown billing action.'});
   }
+
+  ent=await readStripePendingPlan(ent,sub,user.id,true);
 
   const target=String(input.target_plan||'').toLowerCase();
   const current=subscriptionPlan(ent,sub);
